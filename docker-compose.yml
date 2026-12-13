@@ -1,0 +1,15 @@
+# Runs the Ban Sync bot next to Halo, on Halo's Docker network, so it can
+# reach Halo's Postgres at the host name "db". Start Halo first.
+services:
+  bansync:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    networks:
+      - halo
+
+networks:
+  halo:
+    external: true
+    # Halo's network. Check the name with: docker network ls | grep yagpdb
+    name: yagpdb_docker_default

@@ -1,52 +1,47 @@
 """
 Ban Sync Bot
 ============
-When a member is banned in any linked server (by a human, AutoMod, or any other bot),
-every other linked server gets an approval request with Approve / Deny buttons.
-Only the server owner, administrators, or configured approver roles can decide.
+The lightweight companion to Halo. It shares Halo's ban lists: a server can use
+either bot, and bans reach every server on a list whichever bot each one uses.
 
-All configuration (/bansync ...) is restricted to the bot owner.
+- Server admins join a list with /syncbans <code>, set it up with /setupban, and
+  upload their existing bans with /synccurrentbans.
+- Lists are created and managed by the bot owner in Halo's owner panel.
+- Approval cards can be decided by the server owner, administrators, members with
+  Ban Members, or the server's approver roles.
 """
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 import logging
 import os
-import time
 from typing import Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-from db import Database
+from core import SyncEngine, MAX_APPROVALS_PER_SYNC
+from db import (Database, GuildConfig, HANDLER_LITE, MODE_AUTO, MODE_APPROVAL, SCOPE_ALL, SCOPE_MEMBERS,
+                PENDING_BAN)
 
 load_dotenv()
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 HOME_GUILD_ID = int(os.getenv("HOME_GUILD_ID") or 0) or None
 EXTRA_OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x}
-DB_PATH = os.getenv("DB_PATH", "bansync.db")
-# Allow bot owners to click Approve/Deny in any server (default: off, servers decide for themselves).
+# Joins are only seen with the Server Members intent (turn it on in the Developer Portal first).
+MEMBERS_INTENT = os.getenv("MEMBERS_INTENT", "false").lower() in {"1", "true", "yes"}
+# Let bot owners press Approve/Deny in any server (default: off, servers decide for themselves).
 OWNER_CAN_APPROVE = os.getenv("OWNER_CAN_APPROVE", "false").lower() in {"1", "true", "yes"}
+DASHBOARD_URL = os.getenv("HALO_DASHBOARD_URL", "").rstrip("/")
 
-TAG = "[BanSync]"  # prefix on every ban/unban this bot performs, used for loop prevention
 CUSTOM_ID_PREFIX = "bansync"
 
 log = logging.getLogger("bansync")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-
-STATUS_STYLE = {
-    "pending":    ("⏳ Awaiting approval", 0xF1C40F),
-    "processing": ("⚙️ Processing…",       0xF1C40F),
-    "approved":   ("✅ Approved",           0x2ECC71),
-    "denied":     ("❌ Denied",             0x95A5A6),
-    "auto":       ("⚡ Auto-applied",       0x3498DB),
-    "cancelled":  ("🚫 Cancelled",          0x7F8C8D),
-    "failed":     ("⚠️ Failed",             0xE74C3C),
-}
 
 REQUIRED_PERMS = discord.Permissions(
     view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
@@ -54,65 +49,69 @@ REQUIRED_PERMS = discord.Permissions(
 )
 
 
-# ======================================================================
-# Embeds / views
-# ======================================================================
-def build_request_embed(r) -> discord.Embed:
-    is_ban = r["kind"] == "ban"
-    label, color = STATUS_STYLE.get(r["status"], (r["status"], 0x99AAB5))
-    uid = r["user_id"]
-    src = r["source_guild_name"] or str(r["source_guild_id"])
+def mode_label(mode: str) -> str:
+    return "auto ban" if mode == MODE_AUTO else "request approval"
 
-    if is_ban:
-        title = "🔨 Ban Sync Request"
-        desc = f"<@{uid}> was **banned** in **{src}**.\nShould they be banned here as well?"
+
+def scope_label(scope: str) -> str:
+    return "everyone on the list" if scope == SCOPE_ALL else "only current members"
+
+
+# ======================================================================
+# Cards
+# ======================================================================
+def build_card(kind: str, list_name: str, user: Optional[discord.User], user_id: int, reason: str, source: str,
+               moderator: str, status: str) -> discord.Embed:
+    if kind == PENDING_BAN:
+        e = discord.Embed(title="🔨 Ban Sync Request", color=0xF1C40F,
+                          description=f"<@{user_id}> was **banned** in **{source or 'another server'}**.\n"
+                                      f"Should they be banned here as well?")
     else:
-        title = "🕊️ Unban Sync Request"
-        desc = (f"<@{uid}> was **unbanned** in **{src}**, which is where the ban synced to this "
-                f"server came from.\nShould they be unbanned here too?")
-
-    e = discord.Embed(
-        title=title, description=desc, color=color,
-        timestamp=dt.datetime.fromtimestamp(r["event_created_at"], tz=dt.timezone.utc),
-    )
-    e.add_field(name="User", value=f"<@{uid}>\n`{r['user_tag'] or 'unknown'}`\n`{uid}`", inline=True)
-    e.add_field(name="Origin server", value=src, inline=True)
-    mod = f"<@{r['moderator_id']}>\n`{r['moderator_tag']}`" if r["moderator_id"] else "Unknown"
-    e.add_field(name="Actioned by", value=mod, inline=True)
-    e.add_field(name="Reason", value=(r["reason"] or "*No reason provided*")[:1024], inline=False)
-    created = int(discord.utils.snowflake_time(uid).timestamp())
+        e = discord.Embed(title="🕊️ Unban Sync Request", color=0xF1C40F,
+                          description=f"<@{user_id}> was taken off the ban list.\n"
+                                      f"They were banned here through the list. Should they be unbanned here too?")
+    tag = str(user) if user else "unknown"
+    e.add_field(name="User", value=f"<@{user_id}>\n`{tag}`\n`{user_id}`", inline=True)
+    e.add_field(name="Ban list", value=list_name, inline=True)
+    if kind == PENDING_BAN:
+        e.add_field(name="Actioned by", value=moderator or "Unknown", inline=True)
+    e.add_field(name="Reason" if kind == PENDING_BAN else "Why", value=(reason or "*No reason provided*")[:1024],
+                inline=False)
+    created = int(discord.utils.snowflake_time(user_id).timestamp())
     e.add_field(name="Account created", value=f"<t:{created}:D> (<t:{created}:R>)", inline=True)
-
-    status = label
-    if r["decided_by"]:
-        status += f" by <@{r['decided_by']}>"
-    if r["decided_at"] and r["status"] != "pending":
-        status += f" <t:{r['decided_at']}:R>"
-    if r["note"]:
-        status += f"\n> {r['note'][:300]}"
     e.add_field(name="Status", value=status, inline=False)
-
-    if r["user_avatar"]:
-        e.set_thumbnail(url=r["user_avatar"])
-    e.set_footer(text=f"Request #{r['id']} • Approvers: server owner, administrators, approver roles")
+    if user and user.display_avatar:
+        e.set_thumbnail(url=user.display_avatar.url)
+    e.set_footer(text="Approvers: server owner, administrators, Ban Members, approver roles")
+    e.timestamp = discord.utils.utcnow()
     return e
 
 
-def request_view(request_id: int, kind: str) -> discord.ui.View:
-    """Buttons carry the request ID in their custom_id, so they keep working after restarts
+def card_view(kind: str, list_id: int, user_id: int) -> discord.ui.View:
+    """Buttons carry the list and user in their custom_id, so they keep working after restarts
     (handled in on_interaction, not by a stored View)."""
     v = discord.ui.View(timeout=None)
-    if kind == "ban":
+    if kind == PENDING_BAN:
         v.add_item(discord.ui.Button(label="Approve Ban", emoji="🔨", style=discord.ButtonStyle.danger,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:approve:{request_id}"))
-        v.add_item(discord.ui.Button(label="Deny", emoji="✖️", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:deny:{request_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:ban:{list_id}:{user_id}"))
+        v.add_item(discord.ui.Button(label="Ignore", emoji="✖️", style=discord.ButtonStyle.secondary,
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:ignore:{list_id}:{user_id}"))
     else:
         v.add_item(discord.ui.Button(label="Approve Unban", emoji="🕊️", style=discord.ButtonStyle.success,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:approve:{request_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:unban:{list_id}:{user_id}"))
         v.add_item(discord.ui.Button(label="Keep Ban", emoji="🔒", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:deny:{request_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:keep:{list_id}:{user_id}"))
     return v
+
+
+def parse_custom_id(cid: str) -> Optional[tuple[str, int, int]]:
+    parts = cid.split(":")
+    if len(parts) != 4 or parts[0] != CUSTOM_ID_PREFIX or parts[1] not in {"ban", "ignore", "unban", "keep"}:
+        return None
+    try:
+        return parts[1], int(parts[2]), int(parts[3])
+    except ValueError:
+        return None
 
 
 # ======================================================================
@@ -122,16 +121,20 @@ class BanSyncBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.none()
         intents.guilds = True
-        intents.moderation = True  # GUILD_BAN_ADD / GUILD_BAN_REMOVE + audit log events (not privileged)
+        intents.moderation = True  # ban/unban + audit log events (not privileged)
+        intents.members = MEMBERS_INTENT
         super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
-        self.db = Database(DB_PATH)
+        self.db = Database(DATABASE_URL)
+        self.engine = SyncEngine(self.db, self)
         self.owner_set: set[int] = set(EXTRA_OWNER_IDS)
-        # (guild_id, user_id, kind) -> expiry; actions the bot itself is about to perform
-        self._self_actions: dict[tuple[int, int, str], float] = {}
+        self._known_names: dict[int, str] = {}  # names of servers Halo is in, for servers this bot isn't in
 
     # ---------- lifecycle ----------
     async def setup_hook(self) -> None:
         await self.db.connect()
+        await self.db.listen(self.engine.on_peer_event)
+        self.keep_listening.start()
+
         app = await self.application_info()
         if app.team:
             self.owner_set |= {m.id for m in app.team.members}
@@ -139,16 +142,30 @@ class BanSyncBot(commands.Bot):
             self.owner_set.add(app.owner.id)
         log.info("Bot owners: %s", self.owner_set)
 
-        group = BanSyncGroup()
+        for cmd in (syncbans, synccurrentbans, setupban):
+            self.tree.add_command(cmd)
+        owner_group = OwnerGroup()
         if HOME_GUILD_ID:
-            home = discord.Object(HOME_GUILD_ID)
-            self.tree.add_command(group, guild=home)
-            await self.tree.sync(guild=home)
-            log.info("Commands synced to home server %s", HOME_GUILD_ID)
+            self.tree.add_command(owner_group, guild=discord.Object(HOME_GUILD_ID))
+            await self.tree.sync(guild=discord.Object(HOME_GUILD_ID))
         else:
-            self.tree.add_command(group)
-            await self.tree.sync()
-            log.info("Commands synced globally (can take a few minutes to appear)")
+            self.tree.add_command(owner_group)
+        await self.tree.sync()
+        log.info("Commands synced (new ones can take a few minutes to appear)")
+
+    @tasks.loop(seconds=30)
+    async def keep_listening(self) -> None:
+        try:
+            self._known_names = await self.db.known_guild_names()
+        except Exception:
+            log.warning("Could not refresh server names")
+        conn = self.db._listen_conn
+        if conn is None or conn.is_closed():
+            log.warning("Lost the connection that hears Halo; reconnecting")
+            try:
+                await self.db.listen(self.engine.on_peer_event)
+            except Exception:
+                log.exception("Reconnect failed; will retry")
 
     async def close(self) -> None:
         await self.db.close()
@@ -157,45 +174,136 @@ class BanSyncBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) in %d servers", self.user, self.user.id, len(self.guilds))
 
-    async def on_guild_join(self, guild: discord.Guild) -> None:
-        msg = (f"📥 I was added to **{guild.name}** (`{guild.id}`). "
-               f"Use `/bansync link` to add it to the ban sync network.")
-        for oid in self.owner_set:
+    # ---------- DiscordAPI for the sync engine ----------
+    def in_guild(self, guild_id: int) -> bool:
+        return self.get_guild(guild_id) is not None
+
+    def guild_name(self, guild_id: int) -> str:
+        g = self.get_guild(guild_id)
+        return g.name if g else self._known_names.get(guild_id, f"server {guild_id}")
+
+    async def is_member(self, guild_id: int, user_id: int) -> bool:
+        g = self.get_guild(guild_id)
+        if not g:
+            return False
+        if g.get_member(user_id):
+            return True
+        try:
+            await g.fetch_member(user_id)
+            return True
+        except discord.HTTPException:
+            return False
+
+    async def get_ban_reason(self, guild_id: int, user_id: int) -> tuple[bool, Optional[str]]:
+        g = self.get_guild(guild_id)
+        if not g:
+            return False, None
+        try:
+            ban = await g.fetch_ban(discord.Object(user_id))
+            return True, ban.reason
+        except discord.NotFound:
+            return False, None
+        except discord.HTTPException:
+            return False, None
+
+    async def ban(self, guild_id: int, user_id: int, reason: str) -> Optional[str]:
+        g = self.get_guild(guild_id)
+        if not g:
+            return "I'm not in that server."
+        try:
+            await g.ban(discord.Object(user_id), reason=reason[:512], delete_message_seconds=0)
+            return None
+        except discord.NotFound:
+            return "User not found."
+        except discord.Forbidden:
+            return "Missing permission. Make sure I have **Ban Members** and my role is above theirs."
+        except discord.HTTPException as e:
+            return f"Discord error: {e.text or e}"
+
+    async def unban(self, guild_id: int, user_id: int, reason: str) -> Optional[str]:
+        g = self.get_guild(guild_id)
+        if not g:
+            return "I'm not in that server."
+        try:
+            await g.unban(discord.Object(user_id), reason=reason[:512])
+            return None
+        except discord.NotFound:
+            return "Not banned."
+        except discord.Forbidden:
+            return "Missing permission. Make sure I have **Ban Members**."
+        except discord.HTTPException as e:
+            return f"Discord error: {e.text or e}"
+
+    async def post_request(self, guild_id, channel_id, kind, lst, user_id, reason, source, moderator,
+                           auto_status=None) -> int:
+        ch = self.get_channel(channel_id)
+        if not isinstance(ch, discord.abc.Messageable):
+            raise RuntimeError(f"Approval channel {channel_id} not found")
+        try:
+            user = await self.fetch_user(user_id)
+        except discord.HTTPException:
+            user = None
+        status = auto_status or "⏳ Awaiting approval"
+        embed = build_card(kind, lst.name, user, user_id, reason, source, moderator, status)
+        if auto_status:
+            embed.color = 0x3498DB
+            msg = await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            msg = await ch.send(embed=embed, view=card_view(kind, lst.id, user_id),
+                                allowed_mentions=discord.AllowedMentions.none())
+        return msg.id
+
+    async def close_request(self, channel_id: int, message_id: int, status: str) -> None:
+        ch = self.get_channel(channel_id)
+        if not isinstance(ch, discord.abc.Messageable):
+            return
+        try:
+            msg = await ch.fetch_message(message_id)
+            if not msg.embeds:
+                return
+            e = msg.embeds[0]
+            for i, f in enumerate(e.fields):
+                if f.name == "Status":
+                    e.set_field_at(i, name="Status", value=status, inline=False)
+            e.color = 0x95A5A6 if status.startswith(("❌", "🚫", "🔒")) else 0x2ECC71
+            await msg.edit(embed=e, view=None)
+        except discord.HTTPException as err:
+            log.warning("Could not update request card: %s", err)
+
+    async def send_text(self, channel_id: int, text: str) -> None:
+        ch = self.get_channel(channel_id)
+        if isinstance(ch, discord.abc.Messageable):
             try:
-                await (await self.fetch_user(oid)).send(msg)
+                await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
 
-    # ---------- loop prevention ----------
-    def mark_self_action(self, guild_id: int, user_id: int, kind: str) -> None:
-        self._self_actions[(guild_id, user_id, kind)] = time.time() + 60
-
-    def consume_self_action(self, guild_id: int, user_id: int, kind: str) -> bool:
-        exp = self._self_actions.pop((guild_id, user_id, kind), None)
-        return exp is not None and exp > time.time()
+    async def fetch_all_bans(self, guild_id: int) -> list[tuple[int, Optional[str]]]:
+        g = self.get_guild(guild_id)
+        if not g:
+            return []
+        return [(b.user.id, b.reason) async for b in g.bans(limit=10000)]
 
     # ---------- permissions ----------
-    async def can_approve(self, member: discord.abc.User, guild: discord.Guild) -> bool:
+    async def can_decide(self, member: discord.abc.User, guild: discord.Guild) -> bool:
         if OWNER_CAN_APPROVE and member.id in self.owner_set:
             return True
         if not isinstance(member, discord.Member):
             return False
-        if member.id == guild.owner_id or member.guild_permissions.administrator:
+        p = member.guild_permissions
+        if member.id == guild.owner_id or p.administrator or p.ban_members:
             return True
-        roles = set(await self.db.get_roles(guild.id))
-        return any(r.id in roles for r in member.roles)
+        cfg = await self.db.get_config(guild.id)
+        return any(r.id in cfg.approver_roles for r in member.roles)
 
     # ---------- audit log ----------
-    async def find_audit(self, guild: discord.Guild, user: discord.abc.User, kind: str):
-        """Return (moderator, reason) for the most recent ban/unban of `user`.
-        Works for bans by humans, other bots, AutoMod, or the API."""
-        action = discord.AuditLogAction.ban if kind == "ban" else discord.AuditLogAction.unban
+    async def find_audit(self, guild: discord.Guild, user: discord.abc.User):
+        """(moderator, reason) for the most recent ban of `user`, from humans, other bots, AutoMod or the API."""
         for attempt in range(4):
             try:
-                async for entry in guild.audit_logs(limit=15, action=action):
+                async for entry in guild.audit_logs(limit=15, action=discord.AuditLogAction.ban):
                     if entry.target and entry.target.id == user.id:
-                        age = (discord.utils.utcnow() - entry.created_at).total_seconds()
-                        if age < 120:
+                        if (discord.utils.utcnow() - entry.created_at).total_seconds() < 120:
                             return entry.user, entry.reason
             except discord.Forbidden:
                 log.warning("Missing View Audit Log in %s", guild.name)
@@ -203,438 +311,310 @@ class BanSyncBot(commands.Bot):
             except discord.HTTPException:
                 pass
             await asyncio.sleep(1.5 * (attempt + 1))  # audit log entries can lag behind the event
-        reason = None
-        if kind == "ban":
-            try:
-                reason = (await guild.fetch_ban(user)).reason
-            except discord.HTTPException:
-                pass
-        return None, reason
+        try:
+            return None, (await guild.fetch_ban(user)).reason
+        except discord.HTTPException:
+            return None, None
 
     # ---------- events ----------
     async def on_member_ban(self, guild: discord.Guild, user: discord.User | discord.Member) -> None:
-        await self._handle_action(guild, user, "ban")
-
-    async def on_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
-        await self._handle_action(guild, user, "unban")
-
-    async def _handle_action(self, guild: discord.Guild, user: discord.abc.User, kind: str) -> None:
         try:
-            if self.consume_self_action(guild.id, user.id, kind):
-                return  # we did this ourselves as part of a sync
-            cfg = await self.db.get_guild(guild.id)
-            if not cfg or not cfg["linked"]:
+            if not (await self.db.get_config(guild.id)).lite_handles:
                 return
-            moderator, reason = await self.find_audit(guild, user, kind)
+            moderator, reason = await self.find_audit(guild, user)
             if moderator and moderator.id == self.user.id:
                 return
-            if reason and reason.startswith(TAG):
-                return
-
-            if kind == "ban":
-                if not cfg["share_bans"]:
-                    return
-                await self.propagate_ban(guild, user, moderator, reason)
-            else:
-                await self.propagate_unban(guild, user, moderator, reason)
+            await self.engine.on_local_ban(guild.id, user.id, reason, str(moderator) if moderator else "")
         except Exception:
-            log.exception("Error handling %s of %s in %s", kind, user, guild)
+            log.exception("Error handling ban of %s in %s", user, guild)
 
-    async def _new_event(self, kind, guild, user, moderator, reason) -> int:
-        return await self.db.create_event(
-            kind=kind,
-            source_guild_id=guild.id,
-            source_guild_name=guild.name,
-            user_id=user.id,
-            user_tag=str(user),
-            user_avatar=user.display_avatar.url if user.display_avatar else None,
-            moderator_id=moderator.id if moderator else None,
-            moderator_tag=str(moderator) if moderator else None,
-            reason=reason,
-        )
-
-    def _alert_channel(self, guild: discord.Guild, cfg) -> Optional[discord.abc.Messageable]:
-        ch = guild.get_channel(cfg["alert_channel_id"]) if cfg["alert_channel_id"] else None
-        if ch and ch.permissions_for(guild.me).send_messages:
-            return ch
-        return None
-
-    async def _post_request(self, request_id: int, channel) -> None:
-        r = await self.db.get_request(request_id)
-        view = request_view(request_id, r["kind"]) if r["status"] == "pending" else None
-        msg = await channel.send(embed=build_request_embed(r), view=view,
-                                 allowed_mentions=discord.AllowedMentions.none())
-        await self.db.set_request_message(request_id, channel.id, msg.id)
-
-    async def refresh_request_message(self, request_id: int) -> None:
-        r = await self.db.get_request(request_id)
-        if not r or not r["channel_id"] or not r["message_id"]:
-            return
-        ch = self.get_channel(r["channel_id"])
-        if not ch:
-            return
-        view = request_view(request_id, r["kind"]) if r["status"] == "pending" else None
+    async def on_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
         try:
-            await ch.get_partial_message(r["message_id"]).edit(embed=build_request_embed(r), view=view)
-        except discord.HTTPException as e:
-            log.warning("Could not edit request #%s message: %s", request_id, e)
+            await self.engine.on_local_unban(guild.id, user.id)
+        except Exception:
+            log.exception("Error handling unban of %s in %s", user, guild)
 
-    # ---------- performing actions ----------
-    def _audit_reason(self, r, approver: Optional[discord.abc.User]) -> str:
-        who = f"approved by {approver} ({approver.id})" if approver else "auto-sync"
-        base = f"{TAG} {r['kind']} from {r['source_guild_name']} | {who} | {r['reason'] or 'no reason'}"
-        return base[:512]
-
-    async def apply(self, target: discord.Guild, r, approver: Optional[discord.abc.User]) -> Optional[str]:
-        """Ban/unban in target guild. Returns an error string or None on success."""
-        uid, kind = r["user_id"], r["kind"]
-        self.mark_self_action(target.id, uid, kind)
+    async def on_member_join(self, member: discord.Member) -> None:
+        if member.bot:
+            return
         try:
-            if kind == "ban":
-                await target.ban(discord.Object(uid), reason=self._audit_reason(r, approver),
-                                 delete_message_seconds=0)
-            else:
-                await target.unban(discord.Object(uid), reason=self._audit_reason(r, approver))
-            return None
-        except discord.NotFound:
-            self.consume_self_action(target.id, uid, kind)
-            return "User not found (or not banned, for an unban)."
-        except discord.Forbidden:
-            self.consume_self_action(target.id, uid, kind)
-            return ("Missing permission. Make sure I have **Ban Members** and my role is above "
-                    "the user's highest role.")
-        except discord.HTTPException as e:
-            self.consume_self_action(target.id, uid, kind)
-            return f"Discord error: {e.text or e}"
-
-    async def _is_banned(self, guild: discord.Guild, user_id: int) -> Optional[bool]:
-        try:
-            await guild.fetch_ban(discord.Object(user_id))
-            return True
-        except discord.NotFound:
-            return False
-        except discord.HTTPException:
-            return None
-
-    # ---------- propagation ----------
-    async def propagate_ban(self, src: discord.Guild, user, moderator, reason) -> None:
-        event_id = await self._new_event("ban", src, user, moderator, reason)
-        log.info("Ban of %s in %s (event #%s) by %s", user, src.name, event_id, moderator)
-        for cfg in await self.db.linked_guilds():
-            if cfg["guild_id"] == src.id or cfg["mode"] == "off":
-                continue
-            target = self.get_guild(cfg["guild_id"])
-            if not target:
-                continue
-            try:
-                await self._send_to_target(event_id, target, cfg, user.id, "ban")
-            except Exception:
-                log.exception("Failed to propagate ban to %s", target)
-
-    async def propagate_unban(self, src: discord.Guild, user, moderator, reason) -> None:
-        # 1) Cancel pending ban requests that came from this server for this user.
-        pending = await self.db.requests_for_user(user.id, src.id, "ban", ("pending",))
-        for r in pending:
-            if await self.db.transition(r["id"], "pending", "cancelled",
-                                        note=f"User was unbanned in {src.name}."):
-                await self.refresh_request_message(r["id"])
-
-        # 2) Offer unbans where a ban from this server was applied.
-        applied = await self.db.requests_for_user(user.id, src.id, "ban", ("approved", "auto"))
-        targets = {r["target_guild_id"] for r in applied}
-        if not targets:
-            return
-        event_id = await self._new_event("unban", src, user, moderator, reason)
-        for gid in targets:
-            cfg = await self.db.get_guild(gid)
-            target = self.get_guild(gid)
-            if not cfg or not cfg["linked"] or not cfg["sync_unbans"] or cfg["mode"] == "off" or not target:
-                continue
-            try:
-                await self._send_to_target(event_id, target, cfg, user.id, "unban")
-            except Exception:
-                log.exception("Failed to propagate unban to %s", target)
-
-    async def _send_to_target(self, event_id: int, target: discord.Guild, cfg, user_id: int, kind: str):
-        banned = await self._is_banned(target, user_id)
-        if kind == "ban" and banned:
-            return  # already banned there
-        if kind == "unban" and banned is False:
-            return  # already unbanned there
-        if await self.db.has_pending(user_id, target.id, kind):
-            return  # a request for this user is already open in that server
-
-        channel = self._alert_channel(target, cfg)
-        if cfg["mode"] == "auto":
-            rid = await self.db.create_request(event_id, target.id, kind, "processing")
-            r = await self.db.get_request(rid)
-            err = await self.apply(target, r, None)
-            if err:
-                # fall back to a manual request so a human can retry
-                await self.db.transition(rid, "processing", "pending", note=f"Auto-sync failed: {err}")
-            else:
-                await self.db.transition(rid, "processing", "auto")
-            if channel:
-                await self._post_request(rid, channel)
-            return
-
-        if not channel:
-            log.warning("No usable alert channel in %s; skipping request", target.name)
-            return
-        rid = await self.db.create_request(event_id, target.id, kind, "pending")
-        await self._post_request(rid, channel)
+            await self.engine.on_member_join(member.guild.id, member.id)
+        except Exception:
+            log.exception("Error checking %s joining %s", member, member.guild)
 
     # ---------- buttons ----------
     async def on_interaction(self, inter: discord.Interaction) -> None:
-        if inter.type is not discord.InteractionType.component:
+        if inter.type is not discord.InteractionType.component or not inter.guild:
             return
-        cid = (inter.data or {}).get("custom_id", "")
-        if not cid.startswith(CUSTOM_ID_PREFIX + ":"):
+        parsed = parse_custom_id((inter.data or {}).get("custom_id", ""))
+        if not parsed:
             return
+        action, list_id, user_id = parsed
         try:
-            _, action, rid_s = cid.split(":")
-            rid = int(rid_s)
-        except ValueError:
-            return
-        try:
-            await self._handle_button(inter, action, rid)
+            if not await self.can_decide(inter.user, inter.guild):
+                return await inter.response.send_message(
+                    "⛔ Only the server owner, administrators, members with Ban Members, or an approver role "
+                    "can decide this.", ephemeral=True)
+            await inter.response.defer(ephemeral=True, thinking=True)
+            status, reply = await self.engine.decide(inter.guild.id, list_id, user_id, action, str(inter.user))
+            if status and inter.message:
+                await self.close_request(inter.channel_id, inter.message.id, status)
+            await inter.followup.send(reply, ephemeral=True)
         except Exception:
-            log.exception("Button handling failed for request #%s", rid)
+            log.exception("Button handling failed")
             msg = "Something went wrong handling that. Check the bot logs."
             if inter.response.is_done():
                 await inter.followup.send(msg, ephemeral=True)
             else:
                 await inter.response.send_message(msg, ephemeral=True)
 
-    async def _handle_button(self, inter: discord.Interaction, action: str, rid: int) -> None:
-        r = await self.db.get_request(rid)
-        if not r or not inter.guild or inter.guild.id != r["target_guild_id"]:
-            return await inter.response.send_message("This request no longer exists.", ephemeral=True)
-        if not await self.can_approve(inter.user, inter.guild):
-            return await inter.response.send_message(
-                "⛔ Only the server owner, administrators, or a designated approver role can decide this.",
-                ephemeral=True)
-        if r["status"] != "pending":
-            await inter.response.send_message("This request has already been handled.", ephemeral=True)
-            return await self.refresh_request_message(rid)
-
-        await inter.response.defer(ephemeral=True, thinking=True)
-        verb = "ban" if r["kind"] == "ban" else "unban"
-
-        if action == "deny":
-            if not await self.db.transition(rid, "pending", "denied", decided_by=inter.user.id):
-                return await inter.followup.send("Someone else already handled this.", ephemeral=True)
-            await self.refresh_request_message(rid)
-            text = "Kept the ban." if verb == "unban" else "Denied. No ban was applied."
-            return await inter.followup.send(f"✅ {text}", ephemeral=True)
-
-        if action == "approve":
-            if not await self.db.transition(rid, "pending", "processing", decided_by=inter.user.id):
-                return await inter.followup.send("Someone else already handled this.", ephemeral=True)
-            err = await self.apply(inter.guild, r, inter.user)
-            if err:
-                await self.db.transition(rid, "processing", "pending", note=f"Last attempt failed: {err}")
-                await self.refresh_request_message(rid)
-                return await inter.followup.send(f"⚠️ Couldn't {verb}: {err}", ephemeral=True)
-            await self.db.transition(rid, "processing", "approved", decided_by=inter.user.id)
-            await self.refresh_request_message(rid)
-            return await inter.followup.send(f"✅ User {verb}ned (`{r['user_id']}`).", ephemeral=True)
+    # ---------- background jobs ----------
+    def run_and_report(self, coro, channel_id: int) -> None:
+        async def runner():
+            try:
+                text = await coro
+            except Exception:
+                log.exception("Background job failed")
+                text = "it failed, please try again later."
+            if channel_id:
+                await self.send_text(channel_id, text)
+        asyncio.get_running_loop().create_task(runner())
 
 
 bot = BanSyncBot()
 
 
+def settings_text(cfg: GuildConfig, lists, changed: bool) -> str:
+    lines = ["✅ Saved.\n" if changed else "", "**Ban Sync settings**"]
+    lines.append("• Handled by: " + ("this bot" if cfg.lite_handles
+                                     else "Halo (run `/syncbans` here to switch to this bot)"))
+    lines.append(f"• List bans: {mode_label(cfg.mode)}")
+    lines.append(f"• Applies to: {scope_label(cfg.scope)}")
+    lines.append(f"• Approval channel: <#{cfg.approval_channel}>" if cfg.approval_channel
+                 else "• Approval channel: not set")
+    lines.append("• This server's bans: " + ("shared to its lists" if cfg.share_bans else "not shared"))
+    lines.append("• This server's unbans: " + ("sent to the other servers" if cfg.share_unbans else "kept local"))
+    if cfg.approver_roles:
+        lines.append("• Approver roles: " + ", ".join(f"<@&{r}>" for r in cfg.approver_roles))
+    if lists:
+        lines.append("\nLists: " + ", ".join(f"**{l.name}** ({l.bans} bans)" for l in lists))
+    else:
+        lines.append("\nNot on any ban list yet. Join one with `/syncbans <code>`.")
+    if cfg.mode == MODE_APPROVAL and not cfg.approval_channel:
+        lines.append("\n⚠️ Approval mode needs a channel. Set one with the `channel` option.")
+    if not MEMBERS_INTENT and cfg.scope == SCOPE_MEMBERS:
+        lines.append("\nℹ️ People who join later are only checked when you run `/syncbans`, "
+                     "since I can't see joins on this setup.")
+    return "\n".join(l for l in lines if l is not None).strip()
+
+
 # ======================================================================
-# Owner-only slash commands
+# Server commands (Manage Server)
+# ======================================================================
+@app_commands.command(name="syncbans", description="Join a ban list with its invite code and apply its bans, "
+                                                    "or re-apply your lists' bans")
+@app_commands.describe(code="Invite code for a ban list (leave out to re-sync)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def syncbans(inter: discord.Interaction, code: Optional[str] = None):
+    db = bot.db
+    gid = inter.guild_id
+    cfg = await db.get_config(gid)
+    notes = []
+
+    if code:
+        lst = await db.list_by_code(code)
+        if not lst:
+            return await inter.response.send_message(
+                "That invite code doesn't match any ban list. Check it with whoever gave it to you.", ephemeral=True)
+        if await db.join_list(lst.id, gid):
+            notes.append(f"✅ Joined the ban list **{lst.name}** ({lst.bans} bans, {lst.servers} other servers).")
+        else:
+            notes.append(f"This server is already on **{lst.name}**.")
+    elif not await db.guild_lists(gid):
+        return await inter.response.send_message(
+            "This server isn't on any ban list yet. Run `/syncbans` with an invite code to join one.", ephemeral=True)
+
+    if not cfg.lite_handles:
+        cfg.handler = HANDLER_LITE
+        notes.append("This bot now handles ban sync here, instead of Halo.")
+    if cfg.mode == MODE_APPROVAL and not cfg.approval_channel:
+        cfg.approval_channel = inter.channel_id
+        notes.append(f"Approval requests will be posted in <#{inter.channel_id}>. Change that with `/setupban`.")
+    await db.save_config(cfg)
+
+    notes.append(f"🔄 Syncing bans now ({mode_label(cfg.mode)}, {scope_label(cfg.scope)}). "
+                 "I'll post the result here when it's done.")
+    await inter.response.send_message("\n".join(notes))
+    bot.run_and_report(_prefixed("🔄 **Ban Sync:** ", bot.engine.full_sync(gid)), inter.channel_id)
+
+
+async def _prefixed(prefix: str, coro) -> str:
+    return prefix + await coro
+
+
+@app_commands.command(name="synccurrentbans", description="Upload this server's existing bans to its ban lists")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def synccurrentbans(inter: discord.Interaction):
+    db = bot.db
+    gid = inter.guild_id
+    lists = await db.guild_lists(gid)
+    if not lists:
+        return await inter.response.send_message(
+            "This server isn't on any ban list yet. Join one with `/syncbans <code>` first.", ephemeral=True)
+    cfg = await db.get_config(gid)
+    if not cfg.share_bans:
+        return await inter.response.send_message(
+            "Sharing this server's bans is turned off. Turn it on with `/setupban share:On` first.", ephemeral=True)
+
+    await inter.response.send_message(
+        f"📤 Uploading this server's bans to {', '.join(f'**{l.name}**' for l in lists)}. I'll post the result here "
+        f"when it's done.\nServers on auto ban apply them right away; servers on approval get one summary and review "
+        f"them with `/syncbans` ({MAX_APPROVALS_PER_SYNC} at a time).")
+    bot.run_and_report(_prefixed("📤 **Ban Sync import:** ", bot.engine.import_bans(gid)), inter.channel_id)
+
+
+@app_commands.command(name="setupban", description="Show or change how this server handles bans from its ban lists")
+@app_commands.describe(mode="Ban automatically, or ask for approval", who="Only current members, or everyone on the list",
+                       channel="Where approval requests are posted",
+                       unbans="Send this server's unbans to the other servers, or keep them local",
+                       share="Share this server's bans to its lists",
+                       approver_add="Let a role press the approval buttons", approver_remove="Remove an approver role")
+@app_commands.choices(
+    mode=[app_commands.Choice(name="Auto ban", value=MODE_AUTO),
+          app_commands.Choice(name="Request approval", value=MODE_APPROVAL)],
+    who=[app_commands.Choice(name="Only current members", value=SCOPE_MEMBERS),
+         app_commands.Choice(name="Everyone on the list", value=SCOPE_ALL)],
+    unbans=[app_commands.Choice(name="Send to other servers", value="send"),
+            app_commands.Choice(name="Keep local", value="keep")],
+    share=[app_commands.Choice(name="On", value="on"), app_commands.Choice(name="Off", value="off")],
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def setupban(inter: discord.Interaction,
+                   mode: Optional[app_commands.Choice[str]] = None,
+                   who: Optional[app_commands.Choice[str]] = None,
+                   channel: Optional[discord.TextChannel] = None,
+                   unbans: Optional[app_commands.Choice[str]] = None,
+                   share: Optional[app_commands.Choice[str]] = None,
+                   approver_add: Optional[discord.Role] = None,
+                   approver_remove: Optional[discord.Role] = None):
+    db = bot.db
+    cfg = await db.get_config(inter.guild_id)
+    changed = False
+    if mode:
+        cfg.mode, changed = mode.value, True
+    if who:
+        cfg.scope, changed = who.value, True
+    if channel:
+        cfg.approval_channel, changed = channel.id, True
+    if unbans:
+        cfg.share_unbans, changed = unbans.value == "send", True
+    if share:
+        cfg.share_bans, changed = share.value == "on", True
+    if approver_add and approver_add.id not in cfg.approver_roles:
+        cfg.approver_roles.append(approver_add.id)
+        changed = True
+    if approver_remove and approver_remove.id in cfg.approver_roles:
+        cfg.approver_roles.remove(approver_remove.id)
+        changed = True
+    if changed:
+        await db.save_config(cfg)
+
+    text = settings_text(cfg, await db.guild_lists(inter.guild_id), changed)
+    if DASHBOARD_URL:
+        text += f"\n\nDashboard: <{DASHBOARD_URL}/manage/{inter.guild_id}/bansync>"
+    await inter.response.send_message(text, ephemeral=True)
+
+
+# ======================================================================
+# Owner commands
 # ======================================================================
 async def server_ac(inter: discord.Interaction, current: str):
     cur = current.lower()
-    out = []
-    for g in sorted(inter.client.guilds, key=lambda g: g.name.lower()):
-        if cur in g.name.lower() or cur in str(g.id):
-            out.append(app_commands.Choice(name=f"{g.name} ({g.id})"[:100], value=str(g.id)))
-    return out[:25]
+    return [app_commands.Choice(name=f"{g.name} ({g.id})"[:100], value=str(g.id))
+            for g in sorted(inter.client.guilds, key=lambda g: g.name.lower())
+            if cur in g.name.lower() or cur in str(g.id)][:25]
 
 
-def _ns_guild(inter: discord.Interaction) -> Optional[discord.Guild]:
-    gid = getattr(inter.namespace, "server", None)
-    if gid and str(gid).isdigit():
-        return inter.client.get_guild(int(gid))
-    return inter.guild
-
-
-async def channel_ac(inter: discord.Interaction, current: str):
-    g = _ns_guild(inter)
-    if not g:
-        return []
+async def list_ac(inter: discord.Interaction, current: str):
     cur = current.lower()
-    out = []
-    for ch in g.text_channels:
-        p = ch.permissions_for(g.me)
-        if p.send_messages and p.embed_links and cur in ch.name.lower():
-            out.append(app_commands.Choice(name=f"#{ch.name}"[:100], value=str(ch.id)))
-    return out[:25]
+    return [app_commands.Choice(name=f"{l.name} ({l.invite_code})"[:100], value=l.invite_code)
+            for l in await bot.db.all_lists() if cur in l.name.lower() or cur in l.invite_code.lower()][:25]
 
 
-async def role_ac(inter: discord.Interaction, current: str):
-    g = _ns_guild(inter)
-    if not g:
-        return []
-    cur = current.lower()
-    return [app_commands.Choice(name=f"@{r.name}"[:100], value=str(r.id))
-            for r in reversed(g.roles)
-            if not r.is_default() and not r.managed and cur in r.name.lower()][:25]
-
-
-def resolve_guild(inter: discord.Interaction, server: Optional[str]) -> discord.Guild:
-    if server:
-        if not server.isdigit() or not (g := inter.client.get_guild(int(server))):
-            raise app_commands.AppCommandError("I'm not in that server (pick one from the list).")
-        return g
-    if not inter.guild:
-        raise app_commands.AppCommandError("Pick a server.")
-    return inter.guild
-
-
-class BanSyncGroup(app_commands.Group):
+class OwnerGroup(app_commands.Group):
     def __init__(self):
-        super().__init__(name="bansync", description="Configure the Ban Sync network (bot owner only)",
-                         guild_only=True)
+        super().__init__(name="bansync", description="Ban Sync network (bot owner only)", guild_only=True)
 
     async def interaction_check(self, inter: discord.Interaction) -> bool:
         if inter.user.id in inter.client.owner_set:
             return True
-        await inter.response.send_message("⛔ Only the bot owner can configure Ban Sync.", ephemeral=True)
+        await inter.response.send_message("⛔ Only the bot owner can use this.", ephemeral=True)
         return False
 
-    # ----- link / unlink -----
-    @app_commands.command(name="link", description="Add a server to the ban sync network")
-    @app_commands.describe(server="Server to link", channel="Channel where ban requests are posted")
-    @app_commands.autocomplete(server=server_ac, channel=channel_ac)
-    async def link(self, inter: discord.Interaction, server: str, channel: str):
-        g = resolve_guild(inter, server)
-        ch = g.get_channel(int(channel)) if channel.isdigit() else None
-        if not isinstance(ch, discord.TextChannel):
-            raise app_commands.AppCommandError("That channel isn't in the selected server.")
-        await inter.client.db.upsert_guild(g.id, linked=1, alert_channel_id=ch.id)
+    @app_commands.command(name="link", description="Put a server on a ban list, handled by this bot")
+    @app_commands.describe(server="Server to add", ban_list="The ban list", channel="Channel ID for approval requests")
+    @app_commands.autocomplete(server=server_ac, ban_list=list_ac)
+    async def link(self, inter: discord.Interaction, server: str, ban_list: str, channel: Optional[str] = None):
+        g = inter.client.get_guild(int(server)) if server.isdigit() else None
+        if not g:
+            raise app_commands.AppCommandError("I'm not in that server (pick one from the list).")
+        lst = await bot.db.list_by_code(ban_list)
+        if not lst:
+            raise app_commands.AppCommandError("Pick a ban list from the suggestions.")
+        await bot.db.join_list(lst.id, g.id)
+        cfg = await bot.db.get_config(g.id)
+        cfg.handler = HANDLER_LITE
+        if channel and channel.isdigit() and g.get_channel(int(channel)):
+            cfg.approval_channel = int(channel)
+        await bot.db.save_config(cfg)
         missing = [n for n, v in REQUIRED_PERMS if v and not getattr(g.me.guild_permissions, n)]
-        warn = f"\n⚠️ Missing permissions in that server: `{', '.join(missing)}`" if missing else ""
-        await inter.response.send_message(
-            f"✅ **{g.name}** linked. Requests will be posted in {ch.mention}.{warn}", ephemeral=True)
+        warn = f"\n⚠️ Missing permissions there: `{', '.join(missing)}`" if missing else ""
+        await inter.response.send_message(f"✅ **{g.name}** is on **{lst.name}**, handled by this bot.{warn}",
+                                          ephemeral=True)
+        bot.run_and_report(_prefixed("🔄 **Ban Sync:** ", bot.engine.full_sync(g.id)), cfg.approval_channel)
 
-    @app_commands.command(name="unlink", description="Remove a server from the network")
-    @app_commands.autocomplete(server=server_ac)
-    async def unlink(self, inter: discord.Interaction, server: str):
-        g = resolve_guild(inter, server)
-        await inter.client.db.upsert_guild(g.id, linked=0)
-        await inter.response.send_message(f"✅ **{g.name}** unlinked.", ephemeral=True)
+    @app_commands.command(name="unlink", description="Take a server off a ban list")
+    @app_commands.autocomplete(server=server_ac, ban_list=list_ac)
+    async def unlink(self, inter: discord.Interaction, server: str, ban_list: str):
+        lst = await bot.db.list_by_code(ban_list)
+        if not lst or not server.isdigit():
+            raise app_commands.AppCommandError("Pick a server and a ban list from the suggestions.")
+        ok = await bot.db.leave_list(lst.id, int(server))
+        await inter.response.send_message("✅ Removed. Bans already applied stay in place." if ok
+                                          else "That server wasn't on that list.", ephemeral=True)
 
-    # ----- settings -----
-    @app_commands.command(name="channel", description="Change where a server's ban requests are posted")
-    @app_commands.autocomplete(server=server_ac, channel=channel_ac)
-    async def channel(self, inter: discord.Interaction, server: str, channel: str):
-        g = resolve_guild(inter, server)
-        ch = g.get_channel(int(channel)) if channel.isdigit() else None
-        if not isinstance(ch, discord.TextChannel):
-            raise app_commands.AppCommandError("That channel isn't in the selected server.")
-        await inter.client.db.upsert_guild(g.id, alert_channel_id=ch.id)
-        await inter.response.send_message(f"✅ **{g.name}** requests → {ch.mention}", ephemeral=True)
-
-    @app_commands.command(name="mode", description="How a server handles incoming bans")
-    @app_commands.autocomplete(server=server_ac)
-    @app_commands.choices(mode=[
-        app_commands.Choice(name="Manual: staff approve or deny each one", value="manual"),
-        app_commands.Choice(name="Auto: apply immediately and post a notice", value="auto"),
-        app_commands.Choice(name="Off: receive nothing", value="off"),
-    ])
-    async def mode(self, inter: discord.Interaction, server: str, mode: app_commands.Choice[str]):
-        g = resolve_guild(inter, server)
-        await inter.client.db.upsert_guild(g.id, mode=mode.value)
-        await inter.response.send_message(f"✅ **{g.name}** incoming mode: **{mode.value}**", ephemeral=True)
-
-    @app_commands.command(name="share", description="Whether bans in this server are sent to the others")
-    @app_commands.autocomplete(server=server_ac)
-    async def share(self, inter: discord.Interaction, server: str, enabled: bool):
-        g = resolve_guild(inter, server)
-        await inter.client.db.upsert_guild(g.id, share_bans=int(enabled))
-        await inter.response.send_message(
-            f"✅ **{g.name}** outgoing bans: **{'shared' if enabled else 'not shared'}**", ephemeral=True)
-
-    @app_commands.command(name="unbans", description="Whether a server receives unban requests")
-    @app_commands.autocomplete(server=server_ac)
-    async def unbans(self, inter: discord.Interaction, server: str, enabled: bool):
-        g = resolve_guild(inter, server)
-        await inter.client.db.upsert_guild(g.id, sync_unbans=int(enabled))
-        await inter.response.send_message(
-            f"✅ **{g.name}** unban sync: **{'on' if enabled else 'off'}**", ephemeral=True)
-
-    @app_commands.command(name="approver-add", description="Let a role approve or deny requests in a server")
-    @app_commands.autocomplete(server=server_ac, role=role_ac)
-    async def approver_add(self, inter: discord.Interaction, server: str, role: str):
-        g = resolve_guild(inter, server)
-        r = g.get_role(int(role)) if role.isdigit() else None
-        if not r:
-            raise app_commands.AppCommandError("That role isn't in the selected server.")
-        await inter.client.db.upsert_guild(g.id)
-        await inter.client.db.add_role(g.id, r.id)
-        await inter.response.send_message(f"✅ **@{r.name}** can now approve in **{g.name}**.", ephemeral=True)
-
-    @app_commands.command(name="approver-remove", description="Remove an approver role")
-    @app_commands.autocomplete(server=server_ac, role=role_ac)
-    async def approver_remove(self, inter: discord.Interaction, server: str, role: str):
-        g = resolve_guild(inter, server)
-        ok = role.isdigit() and await inter.client.db.remove_role(g.id, int(role))
-        await inter.response.send_message("✅ Removed." if ok else "That role wasn't an approver.", ephemeral=True)
-
-    # ----- info -----
-    @app_commands.command(name="list", description="Show the network and every server's settings")
-    async def list_(self, inter: discord.Interaction):
-        bot_: BanSyncBot = inter.client
-        e = discord.Embed(title="🔗 Ban Sync Network", color=0x5865F2)
-        linked_ids = set()
-        for cfg in await bot_.db.linked_guilds():
-            linked_ids.add(cfg["guild_id"])
-            g = bot_.get_guild(cfg["guild_id"])
-            roles = await bot_.db.get_roles(cfg["guild_id"])
-            name = g.name if g else f"⚠️ Left server {cfg['guild_id']}"
-            chan = f"<#{cfg['alert_channel_id']}>" if cfg["alert_channel_id"] else "❌ not set"
-            e.add_field(name=name[:256], inline=False, value=(
-                f"Channel: {chan}\n"
-                f"Incoming: **{cfg['mode']}** • Shares bans: **{'yes' if cfg['share_bans'] else 'no'}** • "
-                f"Unban sync: **{'on' if cfg['sync_unbans'] else 'off'}**\n"
-                f"Approvers: owner, admins{''.join(f', <@&{r}>' for r in roles)}"
-            ))
-        unlinked = [g for g in bot_.guilds if g.id not in linked_ids]
-        if unlinked:
-            e.add_field(name="Not linked", inline=False,
-                        value="\n".join(f"• {g.name} (`{g.id}`)" for g in unlinked)[:1024])
-        if not e.fields:
-            e.description = "No servers yet. Invite me, then use `/bansync link`."
+    @app_commands.command(name="lists", description="Every ban list, its servers and which bot handles each")
+    async def lists(self, inter: discord.Interaction):
+        e = discord.Embed(title="🔗 Ban lists", color=0x5865F2,
+                          description="Create and manage lists in Halo's owner panel.")
+        for lst in await bot.db.all_lists():
+            guilds = await bot.db.list_guilds(lst.id)
+            handlers = await bot.db.guild_handlers(guilds)
+            lines = [f"• {inter.client.guild_name(g)} — {'this bot' if handlers.get(g) == HANDLER_LITE else 'Halo'}"
+                     for g in guilds]
+            e.add_field(name=f"{lst.name} • `{lst.invite_code}` • {lst.bans} bans"[:256],
+                        value=("\n".join(lines) or "No servers yet")[:1024], inline=False)
         await inter.response.send_message(embed=e, ephemeral=True)
 
-    @app_commands.command(name="lookup", description="Show ban sync history for a user")
+    @app_commands.command(name="lookup", description="Which ban lists a user is on")
     @app_commands.describe(user_id="The user's ID")
     async def lookup(self, inter: discord.Interaction, user_id: str):
         if not user_id.isdigit():
             raise app_commands.AppCommandError("Give a numeric user ID.")
-        bot_: BanSyncBot = inter.client
-        events = await bot_.db.events_for_user(int(user_id))
-        if not events:
-            return await inter.response.send_message("No history for that user.", ephemeral=True)
-        e = discord.Embed(title=f"History for {events[0]['user_tag']} ({user_id})", color=0x5865F2)
-        for ev in events:
-            reqs = await bot_.db.requests_for_event(ev["id"])
-            lines = []
-            for r in reqs:
-                g = bot_.get_guild(r["target_guild_id"])
-                lines.append(f"{STATUS_STYLE.get(r['status'], (r['status'],))[0]} — {g.name if g else r['target_guild_id']}")
-            e.add_field(
-                name=f"{'🔨' if ev['kind'] == 'ban' else '🕊️'} {ev['kind']} in {ev['source_guild_name']} • <t:{ev['created_at']}:d>"[:256],
-                value=(f"Reason: {ev['reason'] or 'none'}\n" + "\n".join(lines or ['No other servers notified']))[:1024],
-                inline=False)
+        found = await bot.db.entries_for_user(int(user_id))
+        if not found:
+            return await inter.response.send_message("That user isn't on any ban list.", ephemeral=True)
+        e = discord.Embed(title=f"Ban lists for {user_id}", color=0x5865F2)
+        for entry, list_name in found:
+            src = "the list owner" if not entry.source_guild_id else inter.client.guild_name(entry.source_guild_id)
+            by = f" by {entry.moderator}" if entry.moderator else ""
+            e.add_field(name=list_name[:256], value=f"From {src}{by}\nReason: {entry.reason}"[:1024], inline=False)
         await inter.response.send_message(embed=e, ephemeral=True)
 
-    @app_commands.command(name="invite", description="Get the invite link with the right permissions")
+    @app_commands.command(name="invite", description="Invite link with the right permissions")
     async def invite(self, inter: discord.Interaction):
         url = discord.utils.oauth_url(inter.client.user.id, permissions=REQUIRED_PERMS,
                                       scopes=("bot", "applications.commands"))
@@ -644,7 +624,7 @@ class BanSyncGroup(app_commands.Group):
 @bot.tree.error
 async def on_app_command_error(inter: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.CheckFailure) and inter.response.is_done():
-        return  # interaction_check already replied
+        return
     msg = str(error) if not isinstance(error, app_commands.CommandInvokeError) else "Something went wrong."
     if isinstance(error, app_commands.CommandInvokeError):
         log.exception("Command error", exc_info=error.original)
@@ -655,6 +635,6 @@ async def on_app_command_error(inter: discord.Interaction, error: app_commands.A
 
 
 if __name__ == "__main__":
-    if not TOKEN:
-        raise SystemExit("Set DISCORD_TOKEN in your environment or .env file.")
+    if not TOKEN or not DATABASE_URL:
+        raise SystemExit("Set DISCORD_TOKEN and DATABASE_URL in your environment or .env file.")
     bot.run(TOKEN, log_handler=None)
