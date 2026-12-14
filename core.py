@@ -162,8 +162,8 @@ class SyncEngine:
         if await self.db.is_ignored(guild_id, e.user_id) or not self.api.in_guild(guild_id):
             return "skipped"
         cfg = await self.db.get_config(guild_id)
-        if not cfg.lite_handles:
-            return "skipped"  # Halo handles that server
+        if not cfg.lite_handles or not cfg.receives:
+            return "skipped"  # Halo handles that server, or it's send-only
         if cfg.mode == MODE_ALERT:
             return await self._alert(cfg, lst, e, known_member)
         if cfg.scope == SCOPE_MEMBERS and not known_member and not await self.api.is_member(guild_id, e.user_id):
@@ -228,7 +228,7 @@ class SyncEngine:
         if not self.api.in_guild(guild_id):
             return
         cfg = await self.db.get_config(guild_id)
-        if not cfg.lite_handles:
+        if not cfg.lite_handles or not cfg.receives:
             return
         if cfg.mode == MODE_ALERT:
             await self._cancel_pending(guild_id, user_id, PENDING_ALERT, f"Taken off the list: {why}")
@@ -370,7 +370,7 @@ class SyncEngine:
             if g == source_guild or not self.api.in_guild(g):
                 continue
             cfg = await self.db.get_config(g)
-            if not cfg.lite_handles:
+            if not cfg.lite_handles or not cfg.receives:
                 continue
             if cfg.mode == MODE_AUTO:
                 await self.full_sync(g)

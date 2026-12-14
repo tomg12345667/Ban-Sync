@@ -422,3 +422,23 @@ async def test_alert_mode_full_sync_report(db):
     api = NoModPerms([B], members={B: {1, 3}}, no_perm_guilds={B})
     msg = await SyncEngine(db, api).full_sync(B)
     assert msg == "Checked 3 list bans: 0 banned, 2 current members flagged."
+
+
+async def test_send_only_shares_but_never_receives(db):
+    from db import MODE_SEND_ONLY
+    lst = await make_list(db)
+    await setup_guild(db, A, lst, mode=MODE_SEND_ONLY)
+    await setup_guild(db, B, lst, mode=MODE_AUTO)
+    api = NoModPerms([A, B], members={A: {50}}, no_perm_guilds={A})  # any ban action in A would fail the test
+    eng = SyncEngine(db, api)
+
+    # A's own ban is shared, and reaches B.
+    await eng.on_local_ban(A, 40, "spam", "Mod#1")
+    assert await db.get_entry(lst.id, 40) and (B, 40) in api.bans
+
+    # B's ban never reaches A: no ban, no card, no alert, even for a member.
+    await eng.on_local_ban(B, 50, "raid", "Mod#2")
+    assert not [c for c in api.cards if c["guild"] == A]
+    await eng.on_member_join(A, 50)
+    assert "Checked 2 list bans: 0 banned." == await eng.full_sync(A)
+    assert not [c for c in api.cards if c["guild"] == A]

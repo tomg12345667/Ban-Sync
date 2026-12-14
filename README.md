@@ -39,7 +39,7 @@ another bot (Dyno, Carl, Wick…) or the API, the other servers on that list get
 
 | Option | Values | What it does |
 |---|---|---|
-| `mode` | Auto ban / Request approval / Alert only | Ban right away (and post a notice), post an approval card, or only warn (see below) |
+| `mode` | Auto ban / Request approval / Alert only / Send only | Ban right away (and post a notice), post an approval card, only warn (see below), or share this server's bans without ever receiving any |
 | `who` | Only current members / Everyone on the list | Members only (others are caught when they join), or ban ahead of time |
 | `channel` | a channel | Where cards and sync results go |
 | `unbans` | Send / Keep local | Send: unbanning here takes them off the lists, and other servers undo their list bans. Keep: they stay banned elsewhere, and this server stops applying their list ban |

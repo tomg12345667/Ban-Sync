@@ -23,8 +23,8 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from core import SyncEngine, MAX_APPROVALS_PER_SYNC
-from db import (Database, GuildConfig, HANDLER_LITE, MODE_AUTO, MODE_APPROVAL, MODE_ALERT, SCOPE_ALL, SCOPE_MEMBERS,
-                PENDING_BAN, PENDING_ALERT)
+from db import (Database, GuildConfig, HANDLER_LITE, MODE_AUTO, MODE_APPROVAL, MODE_ALERT, MODE_SEND_ONLY, SCOPE_ALL,
+                SCOPE_MEMBERS, PENDING_BAN, PENDING_ALERT)
 
 load_dotenv()
 
@@ -54,7 +54,7 @@ ALERT_ONLY_PERMS = discord.Permissions(
 
 
 def mode_label(mode: str) -> str:
-    return {MODE_AUTO: "auto ban", MODE_ALERT: "alert only"}.get(mode, "request approval")
+    return {MODE_AUTO: "auto ban", MODE_ALERT: "alert only", MODE_SEND_ONLY: "send only"}.get(mode, "request approval")
 
 
 def scope_label(scope: str) -> str:
@@ -425,8 +425,12 @@ def settings_text(cfg: GuildConfig, lists, changed: bool) -> str:
         lines.append("\nLists: " + ", ".join(f"**{l.name}** ({l.bans} bans)" for l in lists))
     else:
         lines.append("\nNot on any ban list yet. Join one with `/syncbans <code>`.")
-    if cfg.mode != MODE_AUTO and not cfg.approval_channel:
+    if cfg.mode not in (MODE_AUTO, MODE_SEND_ONLY) and not cfg.approval_channel:
         lines.append("\n⚠️ This mode needs a channel. Set one with the `channel` option.")
+    if cfg.mode == MODE_SEND_ONLY:
+        lines.append("\nℹ️ Send only: this server's bans go to its lists, but nothing from the lists is applied here."
+                     + ("" if cfg.share_bans else " ⚠️ Sharing is off too, so ban sync does nothing here. "
+                                                  "Turn it on with `share:On`."))
     if cfg.mode == MODE_ALERT:
         lines.append("\nℹ️ Alert only: I never ban here. I warn your moderators when someone on a list is a member, "
                      "and this server's own bans aren't shared.")
@@ -485,6 +489,10 @@ async def syncbans(inter: discord.Interaction, code: Optional[str] = None):
         notes.append(f"Approval requests will be posted in <#{inter.channel_id}>. Change that with `/setupban`.")
     await db.save_config(cfg)
 
+    if not cfg.receives:
+        notes.append("📤 This server is in send-only mode: its bans go to the list, and nothing from the list is "
+                     "applied here. Upload the bans you already have with `/synccurrentbans`.")
+        return await inter.response.send_message("\n".join(notes))
     notes.append(f"🔄 Syncing bans now ({mode_label(cfg.mode)}, {scope_label(cfg.scope)}). "
                  "I'll post the result here when it's done.")
     await inter.response.send_message("\n".join(notes))
@@ -531,7 +539,8 @@ async def synccurrentbans(inter: discord.Interaction):
 @app_commands.choices(
     mode=[app_commands.Choice(name="Auto ban", value=MODE_AUTO),
           app_commands.Choice(name="Request approval", value=MODE_APPROVAL),
-          app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT)],
+          app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT),
+          app_commands.Choice(name="Send only (share our bans, never receive)", value=MODE_SEND_ONLY)],
     who=[app_commands.Choice(name="Only current members", value=SCOPE_MEMBERS),
          app_commands.Choice(name="Everyone on the list", value=SCOPE_ALL)],
     unbans=[app_commands.Choice(name="Send to other servers", value="send"),
@@ -620,7 +629,8 @@ class OwnerGroup(app_commands.Group):
     @app_commands.choices(
         mode=[app_commands.Choice(name="Auto ban", value=MODE_AUTO),
               app_commands.Choice(name="Request approval", value=MODE_APPROVAL),
-              app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT)],
+              app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT),
+          app_commands.Choice(name="Send only (share our bans, never receive)", value=MODE_SEND_ONLY)],
         who=[app_commands.Choice(name="Only current members", value=SCOPE_MEMBERS),
              app_commands.Choice(name="Everyone on the list", value=SCOPE_ALL)],
     )
@@ -660,6 +670,8 @@ class OwnerGroup(app_commands.Group):
         await inter.response.send_message(
             f"✅ **{g.name}** is on **{lst.name}**, handled by this bot ({mode_label(cfg.mode)}, "
             f"{'members only' if cfg.mode == MODE_ALERT else scope_label(cfg.scope)}).{warn}", ephemeral=True)
+        if not cfg.receives:
+            return
         bot.run_and_report(_prefixed("🔄 **Ban Sync:** ", bot.engine.full_sync(g.id)), cfg.approval_channel)
 
     @app_commands.command(name="unlink", description="Take a server off a ban list")

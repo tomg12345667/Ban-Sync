@@ -19,6 +19,7 @@ HANDLER_LITE = "lite"  # this bot
 MODE_AUTO = "auto"
 MODE_APPROVAL = "approval"
 MODE_ALERT = "alert"  # no moderator permissions: only warn about members on a list
+MODE_SEND_ONLY = "sendonly"  # share this server's bans, never receive any
 SCOPE_MEMBERS = "members"
 SCOPE_ALL = "all"
 
@@ -46,13 +47,17 @@ class GuildConfig:
     approver_roles: list[int] = field(default_factory=list)
 
     def normalize(self) -> None:
-        if self.mode not in (MODE_AUTO, MODE_ALERT):
+        if self.mode not in (MODE_AUTO, MODE_ALERT, MODE_SEND_ONLY):
             self.mode = MODE_APPROVAL
         if self.scope != SCOPE_ALL:
             self.scope = SCOPE_MEMBERS
         if self.handler != HANDLER_LITE:
             self.handler = HANDLER_HALO
         self.approver_roles = list(self.approver_roles or [])
+
+    @property
+    def receives(self) -> bool:
+        return self.mode != MODE_SEND_ONLY
 
     @property
     def lite_handles(self) -> bool:
