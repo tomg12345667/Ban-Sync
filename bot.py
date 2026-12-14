@@ -145,12 +145,24 @@ class BanSyncBot(commands.Bot):
         for cmd in (syncbans, synccurrentbans, setupban):
             self.tree.add_command(cmd)
         owner_group = OwnerGroup()
+        home_ok = False
         if HOME_GUILD_ID:
-            self.tree.add_command(owner_group, guild=discord.Object(HOME_GUILD_ID))
-            await self.tree.sync(guild=discord.Object(HOME_GUILD_ID))
-        else:
+            home = discord.Object(HOME_GUILD_ID)
+            self.tree.add_command(owner_group, guild=home)
+            try:
+                await self.tree.sync(guild=home)
+                home_ok = True
+            except discord.HTTPException as e:
+                # Usually: the bot hasn't been invited to that server yet.
+                self.tree.remove_command(owner_group.name, guild=home)
+                log.warning("Couldn't add owner commands to HOME_GUILD_ID %s (%s). Using global commands; "
+                            "invite me there and restart to move them.", HOME_GUILD_ID, e.text or e)
+        if not home_ok:
             self.tree.add_command(owner_group)
         await self.tree.sync()
+        app_id = self.application_id
+        log.info("Invite link: %s", discord.utils.oauth_url(app_id, permissions=REQUIRED_PERMS,
+                                                            scopes=("bot", "applications.commands")))
         log.info("Commands synced (new ones can take a few minutes to appear)")
 
     @tasks.loop(seconds=30)
