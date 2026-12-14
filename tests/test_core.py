@@ -341,3 +341,84 @@ async def test_config_round_trip_matches_halo_defaults(db):
     await db.save_config(c)
     got = await db.get_config(123)
     assert got.lite_handles and got.approver_roles == [5, 6]
+
+
+# ---------------------------------------------------------------------------
+# Alert-only mode: no moderator permissions, never bans, only warns.
+
+class NoModPerms(FakeDiscord):
+    """A server where the bot has no moderator permissions: any ban call is a bug."""
+
+    def __init__(self, *a, no_perm_guilds=(), **kw):
+        super().__init__(*a, **kw)
+        self.no_perm = set(no_perm_guilds)
+
+    async def get_ban_reason(self, g, u):
+        assert g not in self.no_perm, "must not read bans without permission"
+        return await super().get_ban_reason(g, u)
+
+    async def ban(self, g, u, reason):
+        assert g not in self.no_perm, "must not ban without permission"
+        return await super().ban(g, u, reason)
+
+    async def unban(self, g, u, reason):
+        assert g not in self.no_perm, "must not unban without permission"
+        return await super().unban(g, u, reason)
+
+
+async def test_alert_mode_warns_about_members_and_never_bans(db):
+    from db import MODE_ALERT
+    lst = await make_list(db)
+    await setup_guild(db, A, lst, mode=MODE_AUTO)
+    await setup_guild(db, B, lst, mode=MODE_ALERT, scope=SCOPE_ALL)  # "all" is ignored in alert mode
+    api = NoModPerms([A, B], members={B: {7}}, no_perm_guilds={B})
+    eng = SyncEngine(db, api)
+
+    await eng.on_local_ban(A, 7, "scam links", "Mod#1")   # member of B: alert
+    await eng.on_local_ban(A, 8, "spam", "Mod#1")         # not in B: nothing yet
+    alerts = [c for c in api.cards if c["guild"] == B]
+    assert [(c["kind"], c["user"], c["source"], c["moderator"]) for c in alerts] == [("alert", 7, "RingNet", "Mod#1")]
+    assert not any(k[0] == B for k in api.bans)
+
+    # 8 joins later: alerted then.
+    await eng.on_member_join(B, 8)
+    assert [c["user"] for c in api.cards if c["guild"] == B] == [7, 8]
+
+    # A re-sync doesn't repeat alerts that are still open.
+    assert "0 current members flagged" not in await eng.full_sync(B)
+    assert len([c for c in api.cards if c["guild"] == B]) == 2
+
+    # "Mark handled" stops repeat alerts for that person.
+    status, reply = await eng.decide(B, lst.id, 7, "handled", "Mod#2")
+    assert status.startswith("✅ Handled") and await db.is_ignored(B, 7)
+    await eng.full_sync(B)
+    assert len([c for c in api.cards if c["guild"] == B and c["user"] == 7]) == 1
+
+
+async def test_alert_mode_server_does_not_share_and_closes_cards(db):
+    from db import MODE_ALERT
+    lst = await make_list(db)
+    await setup_guild(db, A, lst, mode=MODE_AUTO)
+    await setup_guild(db, B, lst, mode=MODE_ALERT)
+    api = NoModPerms([A, B], members={B: {9}}, no_perm_guilds={B})
+    eng = SyncEngine(db, api)
+
+    # A ban seen in the alert-only server isn't shared.
+    await eng.on_local_ban(B, 5, "own ban", "")
+    assert await db.get_entry(lst.id, 5) is None
+
+    # Taken off the list: the open alert card is closed.
+    await eng.on_local_ban(A, 9, "spam", "")
+    await eng.on_local_unban(A, 9)
+    assert api.closed and api.closed[-1][1].startswith("🚫 Cancelled. Taken off the list")
+
+
+async def test_alert_mode_full_sync_report(db):
+    from db import MODE_ALERT
+    lst = await make_list(db)
+    await setup_guild(db, B, lst, mode=MODE_ALERT)
+    for u in (1, 2, 3):
+        await db.add_entry(Entry(list_id=lst.id, user_id=u, reason="x"))
+    api = NoModPerms([B], members={B: {1, 3}}, no_perm_guilds={B})
+    msg = await SyncEngine(db, api).full_sync(B)
+    assert msg == "Checked 3 list bans: 0 banned, 2 current members flagged."

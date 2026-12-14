@@ -18,11 +18,13 @@ HANDLER_LITE = "lite"  # this bot
 
 MODE_AUTO = "auto"
 MODE_APPROVAL = "approval"
+MODE_ALERT = "alert"  # no moderator permissions: only warn about members on a list
 SCOPE_MEMBERS = "members"
 SCOPE_ALL = "all"
 
 PENDING_BAN = "ban"
 PENDING_UNBAN = "unban"
+PENDING_ALERT = "alert"
 
 PEER_CHANNEL = "bansync"
 
@@ -44,7 +46,7 @@ class GuildConfig:
     approver_roles: list[int] = field(default_factory=list)
 
     def normalize(self) -> None:
-        if self.mode != MODE_AUTO:
+        if self.mode not in (MODE_AUTO, MODE_ALERT):
             self.mode = MODE_APPROVAL
         if self.scope != SCOPE_ALL:
             self.scope = SCOPE_MEMBERS

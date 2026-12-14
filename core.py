@@ -11,8 +11,8 @@ import logging
 import time
 from typing import Optional, Protocol
 
-from db import (Database, Entry, BanList, GuildConfig, MODE_AUTO, SCOPE_MEMBERS,
-                PENDING_BAN, PENDING_UNBAN)
+from db import (Database, Entry, BanList, GuildConfig, MODE_AUTO, MODE_ALERT, SCOPE_MEMBERS,
+                PENDING_BAN, PENDING_UNBAN, PENDING_ALERT)
 
 log = logging.getLogger("bansync.core")
 
@@ -86,7 +86,7 @@ class SyncEngine:
             return
         # They chose to ban this person themselves, so an earlier "ignore" no longer applies.
         await self.db.unignore(guild_id, user_id)
-        if not cfg.share_bans or is_sync_reason(reason) or is_softban_reason(reason):
+        if not cfg.share_bans or cfg.mode == MODE_ALERT or is_sync_reason(reason) or is_softban_reason(reason):
             return
 
         reason = (reason or "").strip() or "No reason given"
@@ -99,7 +99,7 @@ class SyncEngine:
         if self.is_own(guild_id, user_id, PENDING_UNBAN):
             return
         cfg = await self.db.get_config(guild_id)
-        if not cfg.lite_handles:
+        if not cfg.lite_handles or cfg.mode == MODE_ALERT:
             return
 
         await self._cancel_pending(guild_id, user_id, PENDING_BAN, "They were unbanned here.")
@@ -164,6 +164,8 @@ class SyncEngine:
         cfg = await self.db.get_config(guild_id)
         if not cfg.lite_handles:
             return "skipped"  # Halo handles that server
+        if cfg.mode == MODE_ALERT:
+            return await self._alert(cfg, lst, e, known_member)
         if cfg.scope == SCOPE_MEMBERS and not known_member and not await self.api.is_member(guild_id, e.user_id):
             return "skipped"  # caught when they join
         banned, _ = await self.api.get_ban_reason(guild_id, e.user_id)
@@ -189,6 +191,24 @@ class SyncEngine:
 
         return await self._request(cfg, PENDING_BAN, lst, e.user_id, e.reason, source, e.moderator)
 
+    async def _alert(self, cfg: GuildConfig, lst: BanList, e: Entry, known_member: bool) -> str:
+        """Alert-only servers: warn the moderators about a member who is on a list. Never touches bans,
+        so it works without moderator permissions."""
+        if not cfg.approval_channel:
+            return "skipped"
+        if not known_member and not await self.api.is_member(cfg.guild_id, e.user_id):
+            return "skipped"  # alerted if they join
+        if not await self.db.add_pending(cfg.guild_id, e.user_id, PENDING_ALERT, lst.id):
+            return "skipped"  # already alerted
+        try:
+            msg_id = await self.api.post_request(cfg.guild_id, cfg.approval_channel, PENDING_ALERT, lst, e.user_id,
+                                                 e.reason, self.entry_source(e), e.moderator)
+        except Exception:
+            await self.db.take_pending(cfg.guild_id, e.user_id, PENDING_ALERT)
+            raise
+        await self.db.set_pending_message(cfg.guild_id, e.user_id, PENDING_ALERT, cfg.approval_channel, msg_id)
+        return "alerted"
+
     async def _request(self, cfg: GuildConfig, kind: str, lst: BanList, user_id: int, reason: str, source: str,
                        moderator: str, note: str = "") -> str:
         if not cfg.approval_channel:
@@ -209,6 +229,9 @@ class SyncEngine:
             return
         cfg = await self.db.get_config(guild_id)
         if not cfg.lite_handles:
+            return
+        if cfg.mode == MODE_ALERT:
+            await self._cancel_pending(guild_id, user_id, PENDING_ALERT, f"Taken off the list: {why}")
             return
         await self._cancel_pending(guild_id, user_id, PENDING_BAN, why)
         if await self.db.entry_for_guild_user(guild_id, user_id):
@@ -234,7 +257,7 @@ class SyncEngine:
     async def decide(self, guild_id: int, list_id: int, user_id: int, action: str, decided_by: str) -> tuple[str, str]:
         """Handles a button press. Returns (status for the card, private reply), or ("", reply) when
         the card should stay as it is."""
-        kind = PENDING_UNBAN if action in ("unban", "keep") else PENDING_BAN
+        kind = {"unban": PENDING_UNBAN, "keep": PENDING_UNBAN, "handled": PENDING_ALERT}.get(action, PENDING_BAN)
         if not await self.db.take_pending(guild_id, user_id, kind):
             return "Already handled", "This request was already handled."
 
@@ -265,6 +288,11 @@ class SyncEngine:
                 return "", f"⚠️ Couldn't unban: {err}"
             return f"🕊️ Unbanned by {decided_by}", "✅ Unbanned."
 
+        if action == "handled":
+            # Handled once means no repeat alerts for them here.
+            await self.db.ignore(guild_id, user_id)
+            return f"✅ Handled by {decided_by}", "Marked as handled. You won't be alerted about them here again."
+
         return f"🔒 Kept banned by {decided_by}", "Kept the ban."
 
     # ---------- full sync and import ----------
@@ -273,7 +301,7 @@ class SyncEngine:
         truncated = len(entries) > MAX_FULL_SYNC_ENTRIES
         entries = entries[:MAX_FULL_SYNC_ENTRIES]
         lists: dict[int, Optional[BanList]] = {}
-        checked = banned = requested = 0
+        checked = banned = requested = alerted = 0
         capped = False
         for e in entries:
             if e.list_id not in lists:
@@ -289,18 +317,24 @@ class SyncEngine:
                 continue
             if res == "banned":
                 banned += 1
-            elif res == "requested":
-                requested += 1
-                if requested >= MAX_APPROVALS_PER_SYNC:
+            elif res in ("requested", "alerted"):
+                if res == "alerted":
+                    alerted += 1
+                else:
+                    requested += 1
+                if requested + alerted >= MAX_APPROVALS_PER_SYNC:
                     capped = True
                     break
 
         msg = f"Checked {checked} list bans: {banned} banned"
         if requested:
             msg += f", {requested} sent for approval"
+        if alerted:
+            msg += f", {alerted} current members flagged"
         msg += "."
         if capped:
-            msg += f" Only {MAX_APPROVALS_PER_SYNC} approval requests are posted per sync; run it again after handling them."
+            msg += (f" Only {MAX_APPROVALS_PER_SYNC} approval requests or alerts are posted per sync; "
+                    "run it again after handling them.")
         if truncated:
             msg += f" Only the first {MAX_FULL_SYNC_ENTRIES} bans were checked."
         return msg

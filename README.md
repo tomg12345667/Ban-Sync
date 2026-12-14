@@ -39,7 +39,7 @@ another bot (Dyno, Carl, Wick…) or the API, the other servers on that list get
 
 | Option | Values | What it does |
 |---|---|---|
-| `mode` | Auto ban / Request approval | Ban right away (and post a notice), or post an approval card |
+| `mode` | Auto ban / Request approval / Alert only | Ban right away (and post a notice), post an approval card, or only warn (see below) |
 | `who` | Only current members / Everyone on the list | Members only (others are caught when they join), or ban ahead of time |
 | `channel` | a channel | Where cards and sync results go |
 | `unbans` | Send / Keep local | Send: unbanning here takes them off the lists, and other servers undo their list bans. Keep: they stay banned elsewhere, and this server stops applying their list ban |
@@ -48,6 +48,23 @@ another bot (Dyno, Carl, Wick…) or the API, the other servers on that list get
 
 The same settings are on Halo's dashboard (**Moderation → Ban Sync**) for servers
 where Halo is also present.
+
+### Alert only: no moderator permissions
+
+Some communities won't give a bot any moderator permissions. Invite it with the
+**alert-only link** (`/bansync invite` shows it; it asks only for View Channels, Send
+Messages, Embed Links and Read Message History), then run:
+
+```
+/syncbans <code>
+/setupban mode:Alert only
+```
+
+In this mode the bot **never bans or reads bans** in that server. When someone on one of
+its lists is a member, the bot posts a ⚠️ alert: who they are, which list, why, and where they
+were banned. Members are flagged when `/syncbans` runs and, with the Server Members intent
+on, the moment they join. Moderators decide what to do; **Mark handled** closes the alert
+and stops repeat alerts for that person. The server only receives: its own bans aren't shared.
 
 **Who can press the buttons:** the server owner, administrators, members with
 **Ban Members**, and the server's approver roles.
@@ -60,7 +77,7 @@ where Halo is also present.
 | `/bansync unlink server ban_list` | Take a server off a list |
 | `/bansync lists` | Every list, its servers, and which bot handles each |
 | `/bansync lookup user_id` | Which lists a user is on, where from, and why |
-| `/bansync invite` | Invite link with the right permissions |
+| `/bansync invite` | Invite links: normal, and alert-only (no moderator permissions) |
 
 ## Setup (next to Halo, with Docker)
 

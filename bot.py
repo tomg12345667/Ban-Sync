@@ -23,8 +23,8 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from core import SyncEngine, MAX_APPROVALS_PER_SYNC
-from db import (Database, GuildConfig, HANDLER_LITE, MODE_AUTO, MODE_APPROVAL, SCOPE_ALL, SCOPE_MEMBERS,
-                PENDING_BAN)
+from db import (Database, GuildConfig, HANDLER_LITE, MODE_AUTO, MODE_APPROVAL, MODE_ALERT, SCOPE_ALL, SCOPE_MEMBERS,
+                PENDING_BAN, PENDING_ALERT)
 
 load_dotenv()
 
@@ -47,10 +47,14 @@ REQUIRED_PERMS = discord.Permissions(
     view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
     ban_members=True, view_audit_log=True,
 )
+# For servers that won't give the bot moderator permissions (alert-only mode).
+ALERT_ONLY_PERMS = discord.Permissions(
+    view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
+)
 
 
 def mode_label(mode: str) -> str:
-    return "auto ban" if mode == MODE_AUTO else "request approval"
+    return {MODE_AUTO: "auto ban", MODE_ALERT: "alert only"}.get(mode, "request approval")
 
 
 def scope_label(scope: str) -> str:
@@ -62,7 +66,11 @@ def scope_label(scope: str) -> str:
 # ======================================================================
 def build_card(kind: str, list_name: str, user: Optional[discord.User], user_id: int, reason: str, source: str,
                moderator: str, status: str) -> discord.Embed:
-    if kind == PENDING_BAN:
+    if kind == PENDING_ALERT:
+        e = discord.Embed(title="⚠️ A member is on a ban list", color=0xF1C40F,
+                          description=f"<@{user_id}> was **banned** in **{source or 'another server'}** and is a member "
+                                      f"here.\nBan sync is in alert-only mode, so nothing was done. Your moderators decide.")
+    elif kind == PENDING_BAN:
         e = discord.Embed(title="🔨 Ban Sync Request", color=0xF1C40F,
                           description=f"<@{user_id}> was **banned** in **{source or 'another server'}**.\n"
                                       f"Should they be banned here as well?")
@@ -73,9 +81,9 @@ def build_card(kind: str, list_name: str, user: Optional[discord.User], user_id:
     tag = str(user) if user else "unknown"
     e.add_field(name="User", value=f"<@{user_id}>\n`{tag}`\n`{user_id}`", inline=True)
     e.add_field(name="Ban list", value=list_name, inline=True)
-    if kind == PENDING_BAN:
+    if kind in (PENDING_BAN, PENDING_ALERT):
         e.add_field(name="Actioned by", value=moderator or "Unknown", inline=True)
-    e.add_field(name="Reason" if kind == PENDING_BAN else "Why", value=(reason or "*No reason provided*")[:1024],
+    e.add_field(name="Why" if kind == "unban" else "Reason", value=(reason or "*No reason provided*")[:1024],
                 inline=False)
     created = int(discord.utils.snowflake_time(user_id).timestamp())
     e.add_field(name="Account created", value=f"<t:{created}:D> (<t:{created}:R>)", inline=True)
@@ -91,7 +99,10 @@ def card_view(kind: str, list_id: int, user_id: int) -> discord.ui.View:
     """Buttons carry the list and user in their custom_id, so they keep working after restarts
     (handled in on_interaction, not by a stored View)."""
     v = discord.ui.View(timeout=None)
-    if kind == PENDING_BAN:
+    if kind == PENDING_ALERT:
+        v.add_item(discord.ui.Button(label="Mark handled", emoji="✅", style=discord.ButtonStyle.secondary,
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:handled:{list_id}:{user_id}"))
+    elif kind == PENDING_BAN:
         v.add_item(discord.ui.Button(label="Approve Ban", emoji="🔨", style=discord.ButtonStyle.danger,
                                      custom_id=f"{CUSTOM_ID_PREFIX}:ban:{list_id}:{user_id}"))
         v.add_item(discord.ui.Button(label="Ignore", emoji="✖️", style=discord.ButtonStyle.secondary,
@@ -106,7 +117,7 @@ def card_view(kind: str, list_id: int, user_id: int) -> discord.ui.View:
 
 def parse_custom_id(cid: str) -> Optional[tuple[str, int, int]]:
     parts = cid.split(":")
-    if len(parts) != 4 or parts[0] != CUSTOM_ID_PREFIX or parts[1] not in {"ban", "ignore", "unban", "keep"}:
+    if len(parts) != 4 or parts[0] != CUSTOM_ID_PREFIX or parts[1] not in {"ban", "ignore", "unban", "keep", "handled"}:
         return None
     try:
         return parts[1], int(parts[2]), int(parts[3])
@@ -163,6 +174,8 @@ class BanSyncBot(commands.Bot):
         app_id = self.application_id
         log.info("Invite link: %s", discord.utils.oauth_url(app_id, permissions=REQUIRED_PERMS,
                                                             scopes=("bot", "applications.commands")))
+        log.info("Alert-only invite link (no mod permissions): %s",
+                 discord.utils.oauth_url(app_id, permissions=ALERT_ONLY_PERMS, scopes=("bot", "applications.commands")))
         log.info("Commands synced (new ones can take a few minutes to appear)")
 
     @tasks.loop(seconds=30)
@@ -255,7 +268,7 @@ class BanSyncBot(commands.Bot):
             user = await self.fetch_user(user_id)
         except discord.HTTPException:
             user = None
-        status = auto_status or "⏳ Awaiting approval"
+        status = auto_status or ("⏳ Waiting for a moderator" if kind == PENDING_ALERT else "⏳ Awaiting approval")
         embed = build_card(kind, lst.name, user, user_id, reason, source, moderator, status)
         if auto_status:
             embed.color = 0x3498DB
@@ -412,8 +425,11 @@ def settings_text(cfg: GuildConfig, lists, changed: bool) -> str:
         lines.append("\nLists: " + ", ".join(f"**{l.name}** ({l.bans} bans)" for l in lists))
     else:
         lines.append("\nNot on any ban list yet. Join one with `/syncbans <code>`.")
-    if cfg.mode == MODE_APPROVAL and not cfg.approval_channel:
-        lines.append("\n⚠️ Approval mode needs a channel. Set one with the `channel` option.")
+    if cfg.mode != MODE_AUTO and not cfg.approval_channel:
+        lines.append("\n⚠️ This mode needs a channel. Set one with the `channel` option.")
+    if cfg.mode == MODE_ALERT:
+        lines.append("\nℹ️ Alert only: I never ban here. I warn your moderators when someone on a list is a member, "
+                     "and this server's own bans aren't shared.")
     if not MEMBERS_INTENT and cfg.scope == SCOPE_MEMBERS:
         lines.append("\nℹ️ People who join later are only checked when you run `/syncbans`, "
                      "since I can't see joins on this setup.")
@@ -450,7 +466,7 @@ async def syncbans(inter: discord.Interaction, code: Optional[str] = None):
     if not cfg.lite_handles:
         cfg.handler = HANDLER_LITE
         notes.append("This bot now handles ban sync here, instead of Halo.")
-    if cfg.mode == MODE_APPROVAL and not cfg.approval_channel:
+    if cfg.mode != MODE_AUTO and not cfg.approval_channel:
         cfg.approval_channel = inter.channel_id
         notes.append(f"Approval requests will be posted in <#{inter.channel_id}>. Change that with `/setupban`.")
     await db.save_config(cfg)
@@ -476,6 +492,10 @@ async def synccurrentbans(inter: discord.Interaction):
         return await inter.response.send_message(
             "This server isn't on any ban list yet. Join one with `/syncbans <code>` first.", ephemeral=True)
     cfg = await db.get_config(gid)
+    if cfg.mode == MODE_ALERT:
+        return await inter.response.send_message(
+            "This server is in alert-only mode, where I have no permission to read your bans. "
+            "Switch modes with `/setupban mode:` first.", ephemeral=True)
     if not cfg.share_bans:
         return await inter.response.send_message(
             "Sharing this server's bans is turned off. Turn it on with `/setupban share:On` first.", ephemeral=True)
@@ -488,14 +508,15 @@ async def synccurrentbans(inter: discord.Interaction):
 
 
 @app_commands.command(name="setupban", description="Show or change how this server handles bans from its ban lists")
-@app_commands.describe(mode="Ban automatically, or ask for approval", who="Only current members, or everyone on the list",
+@app_commands.describe(mode="Ban automatically, ask for approval, or only alert (no mod permissions)", who="Only current members, or everyone on the list",
                        channel="Where approval requests are posted",
                        unbans="Send this server's unbans to the other servers, or keep them local",
                        share="Share this server's bans to its lists",
                        approver_add="Let a role press the approval buttons", approver_remove="Remove an approver role")
 @app_commands.choices(
     mode=[app_commands.Choice(name="Auto ban", value=MODE_AUTO),
-          app_commands.Choice(name="Request approval", value=MODE_APPROVAL)],
+          app_commands.Choice(name="Request approval", value=MODE_APPROVAL),
+          app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT)],
     who=[app_commands.Choice(name="Only current members", value=SCOPE_MEMBERS),
          app_commands.Choice(name="Everyone on the list", value=SCOPE_ALL)],
     unbans=[app_commands.Choice(name="Send to other servers", value="send"),
@@ -626,11 +647,14 @@ class OwnerGroup(app_commands.Group):
             e.add_field(name=list_name[:256], value=f"From {src}{by}\nReason: {entry.reason}"[:1024], inline=False)
         await inter.response.send_message(embed=e, ephemeral=True)
 
-    @app_commands.command(name="invite", description="Invite link with the right permissions")
+    @app_commands.command(name="invite", description="Invite links: normal, and alert-only (no mod permissions)")
     async def invite(self, inter: discord.Interaction):
-        url = discord.utils.oauth_url(inter.client.user.id, permissions=REQUIRED_PERMS,
-                                      scopes=("bot", "applications.commands"))
-        await inter.response.send_message(f"Invite link:\n{url}", ephemeral=True)
+        scopes = ("bot", "applications.commands")
+        full = discord.utils.oauth_url(inter.client.user.id, permissions=REQUIRED_PERMS, scopes=scopes)
+        alert = discord.utils.oauth_url(inter.client.user.id, permissions=ALERT_ONLY_PERMS, scopes=scopes)
+        await inter.response.send_message(
+            f"**Normal** (can ban):\n{full}\n\n**Alert only** (no moderator permissions; use "
+            f"`/setupban mode:Alert only` there):\n{alert}", ephemeral=True)
 
 
 @bot.tree.error
