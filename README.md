@@ -27,7 +27,7 @@ another bot (Dyno, Carl, Wick…) or the API, the other servers on that list get
 
 ## Commands
 
-**Server commands** (Manage Server; hidden from everyone else):
+**Server commands** (Manage Server, or the bot owner in any server; everyone else gets a short "no permission" reply):
 
 | Command | What it does |
 |---|---|
@@ -67,7 +67,7 @@ on, the moment they join. Moderators decide what to do; **Mark handled** closes 
 and stops repeat alerts for that person. The server only receives: its own bans aren't shared.
 
 **Who can press the buttons:** the server owner, administrators, members with
-**Ban Members**, and the server's approver roles.
+**Ban Members**, the server's approver roles, and the bot owner.
 
 **Owner commands** (`/bansync`, bot owner only):
 

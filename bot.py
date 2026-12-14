@@ -34,8 +34,8 @@ HOME_GUILD_ID = int(os.getenv("HOME_GUILD_ID") or 0) or None
 EXTRA_OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x}
 # Joins are only seen with the Server Members intent (turn it on in the Developer Portal first).
 MEMBERS_INTENT = os.getenv("MEMBERS_INTENT", "false").lower() in {"1", "true", "yes"}
-# Let bot owners press Approve/Deny in any server (default: off, servers decide for themselves).
-OWNER_CAN_APPROVE = os.getenv("OWNER_CAN_APPROVE", "false").lower() in {"1", "true", "yes"}
+# Bot owners can press the approval buttons in any server (set to false to leave it to each server).
+OWNER_CAN_APPROVE = os.getenv("OWNER_CAN_APPROVE", "true").lower() in {"1", "true", "yes"}
 DASHBOARD_URL = os.getenv("HALO_DASHBOARD_URL", "").rstrip("/")
 
 CUSTOM_ID_PREFIX = "bansync"
@@ -439,12 +439,26 @@ def settings_text(cfg: GuildConfig, lists, changed: bool) -> str:
 # ======================================================================
 # Server commands (Manage Server)
 # ======================================================================
+async def require_manager(inter: discord.Interaction) -> bool:
+    """Server commands: members with Manage Server (or admins) and the bot owners, who can set up any server.
+    Replies and returns False for everyone else."""
+    if inter.user.id in bot.owner_set:
+        return True
+    perms = getattr(inter.user, "guild_permissions", None)
+    if perms and (perms.manage_guild or perms.administrator):
+        return True
+    await inter.response.send_message("⛔ You need the **Manage Server** permission to set up ban sync here.",
+                                      ephemeral=True)
+    return False
+
+
 @app_commands.command(name="syncbans", description="Join a ban list with its invite code and apply its bans, "
                                                     "or re-apply your lists' bans")
 @app_commands.describe(code="Invite code for a ban list (leave out to re-sync)")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 async def syncbans(inter: discord.Interaction, code: Optional[str] = None):
+    if not await require_manager(inter):
+        return
     db = bot.db
     gid = inter.guild_id
     cfg = await db.get_config(gid)
@@ -483,8 +497,9 @@ async def _prefixed(prefix: str, coro) -> str:
 
 @app_commands.command(name="synccurrentbans", description="Upload this server's existing bans to its ban lists")
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 async def synccurrentbans(inter: discord.Interaction):
+    if not await require_manager(inter):
+        return
     db = bot.db
     gid = inter.guild_id
     lists = await db.guild_lists(gid)
@@ -524,7 +539,6 @@ async def synccurrentbans(inter: discord.Interaction):
     share=[app_commands.Choice(name="On", value="on"), app_commands.Choice(name="Off", value="off")],
 )
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 async def setupban(inter: discord.Interaction,
                    mode: Optional[app_commands.Choice[str]] = None,
                    who: Optional[app_commands.Choice[str]] = None,
@@ -533,6 +547,8 @@ async def setupban(inter: discord.Interaction,
                    share: Optional[app_commands.Choice[str]] = None,
                    approver_add: Optional[discord.Role] = None,
                    approver_remove: Optional[discord.Role] = None):
+    if not await require_manager(inter):
+        return
     db = bot.db
     cfg = await db.get_config(inter.guild_id)
     changed = False
