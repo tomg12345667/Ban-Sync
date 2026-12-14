@@ -52,6 +52,7 @@ class DiscordAPI(Protocol):
         """Posts an approval card (or, with auto_status, an already-decided notice). Returns the message ID."""
     async def close_request(self, channel_id: int, message_id: int, status: str) -> None: ...
     async def send_text(self, channel_id: int, text: str) -> None: ...
+    async def post_ban_log(self, channel_id: int, guild_id: int, user_id: int, reason: str, moderator: str) -> None: ...
     async def fetch_all_bans(self, guild_id: int) -> list[tuple[int, Optional[str]]]: ...
 
 
@@ -69,6 +70,23 @@ class SyncEngine:
     def is_own(self, guild_id: int, user_id: int, kind: str) -> bool:
         exp = self._own_actions.pop((guild_id, user_id, kind), None)
         return exp is not None and exp > time.time()
+
+    def card_channel(self, cfg: GuildConfig) -> int:
+        """Where a server's cards and alerts go: its staff server's channel when this bot is in that
+        server, otherwise its own approval channel."""
+        if cfg.has_staff_link and self.api.in_guild(cfg.staff_guild):
+            return cfg.staff_channel
+        return cfg.approval_channel
+
+    async def log_staff_ban(self, guild_id: int, user_id: int, reason: Optional[str], moderator: str) -> None:
+        """Posts a ban made in a server to its staff server, when the ban log is on."""
+        cfg = await self.db.get_config(guild_id)
+        if not cfg.lite_handles or not cfg.staff_ban_log or not cfg.has_staff_link:
+            return
+        if not self.api.in_guild(cfg.staff_guild):
+            return
+        await self.api.post_ban_log(cfg.staff_channel, guild_id, user_id, (reason or "").strip() or "No reason given",
+                                    moderator)
 
     def entry_source(self, e: Entry) -> str:
         return "the list owner" if not e.source_guild_id else self.api.guild_name(e.source_guild_id)
@@ -173,19 +191,20 @@ class SyncEngine:
             return "skipped"
 
         source = self.entry_source(e)
+        channel = self.card_channel(cfg)
         if cfg.mode == MODE_AUTO:
             self.mark_own(guild_id, e.user_id, PENDING_BAN)
             err = await self.api.ban(guild_id, e.user_id, sync_reason(lst, f"{e.reason} (from {source})"))
             if err:
                 self.is_own(guild_id, e.user_id, PENDING_BAN)  # clear the mark
                 log.warning("Auto ban failed in %s: %s", guild_id, err)
-                if not cfg.approval_channel:
+                if not channel:
                     return "skipped"
                 # Fall back to a request so a human can retry once the problem is fixed.
                 return await self._request(cfg, PENDING_BAN, lst, e.user_id, e.reason, source, e.moderator,
                                            note=f"Auto ban failed: {err}")
-            if cfg.approval_channel:
-                await self.api.post_request(guild_id, cfg.approval_channel, PENDING_BAN, lst, e.user_id,
+            if channel:
+                await self.api.post_request(guild_id, channel, PENDING_BAN, lst, e.user_id,
                                             e.reason, source, e.moderator, auto_status="⚡ Banned automatically")
             return "banned"
 
@@ -194,34 +213,36 @@ class SyncEngine:
     async def _alert(self, cfg: GuildConfig, lst: BanList, e: Entry, known_member: bool) -> str:
         """Alert-only servers: warn the moderators about a member who is on a list. Never touches bans,
         so it works without moderator permissions."""
-        if not cfg.approval_channel:
+        channel = self.card_channel(cfg)
+        if not channel:
             return "skipped"
         if not known_member and not await self.api.is_member(cfg.guild_id, e.user_id):
             return "skipped"  # alerted if they join
         if not await self.db.add_pending(cfg.guild_id, e.user_id, PENDING_ALERT, lst.id):
             return "skipped"  # already alerted
         try:
-            msg_id = await self.api.post_request(cfg.guild_id, cfg.approval_channel, PENDING_ALERT, lst, e.user_id,
+            msg_id = await self.api.post_request(cfg.guild_id, channel, PENDING_ALERT, lst, e.user_id,
                                                  e.reason, self.entry_source(e), e.moderator)
         except Exception:
             await self.db.take_pending(cfg.guild_id, e.user_id, PENDING_ALERT)
             raise
-        await self.db.set_pending_message(cfg.guild_id, e.user_id, PENDING_ALERT, cfg.approval_channel, msg_id)
+        await self.db.set_pending_message(cfg.guild_id, e.user_id, PENDING_ALERT, channel, msg_id)
         return "alerted"
 
     async def _request(self, cfg: GuildConfig, kind: str, lst: BanList, user_id: int, reason: str, source: str,
                        moderator: str, note: str = "") -> str:
-        if not cfg.approval_channel:
+        channel = self.card_channel(cfg)
+        if not channel:
             return "skipped"  # nowhere to ask; the next sync picks it up once a channel is set
         if not await self.db.add_pending(cfg.guild_id, user_id, kind, lst.id):
             return "skipped"  # already waiting
         try:
-            msg_id = await self.api.post_request(cfg.guild_id, cfg.approval_channel, kind, lst, user_id,
+            msg_id = await self.api.post_request(cfg.guild_id, channel, kind, lst, user_id,
                                                  (reason + (f"\n⚠️ {note}" if note else "")), source, moderator)
         except Exception:
             await self.db.take_pending(cfg.guild_id, user_id, kind)
             raise
-        await self.db.set_pending_message(cfg.guild_id, user_id, kind, cfg.approval_channel, msg_id)
+        await self.db.set_pending_message(cfg.guild_id, user_id, kind, channel, msg_id)
         return "requested"
 
     async def apply_unban(self, guild_id: int, lst: BanList, user_id: int, why: str) -> None:
@@ -246,8 +267,8 @@ class SyncEngine:
             if err:
                 self.is_own(guild_id, user_id, PENDING_UNBAN)
                 log.warning("Auto unban failed in %s: %s", guild_id, err)
-            elif cfg.approval_channel:
-                await self.api.post_request(guild_id, cfg.approval_channel, PENDING_UNBAN, lst, user_id, why,
+            elif self.card_channel(cfg):
+                await self.api.post_request(guild_id, self.card_channel(cfg), PENDING_UNBAN, lst, user_id, why,
                                             "", "", auto_status="⚡ Unbanned automatically")
             return
 

@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS bansync_pending (
 ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS handler TEXT NOT NULL DEFAULT 'halo';
 ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS approver_roles BIGINT[] NOT NULL DEFAULT '{}';
 ALTER TABLE bansync_entries ADD COLUMN IF NOT EXISTS moderator TEXT NOT NULL DEFAULT '';
+ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS staff_guild BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS staff_channel BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS staff_roles BIGINT[] NOT NULL DEFAULT '{}';
+ALTER TABLE bansync_guild_configs ADD COLUMN IF NOT EXISTS staff_ban_log BOOLEAN NOT NULL DEFAULT false;
 
 -- Halo's record of servers it's in (bot/schema.go), used for server names.
 CREATE TABLE IF NOT EXISTS joined_guilds (

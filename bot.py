@@ -65,19 +65,26 @@ def scope_label(scope: str) -> str:
 # Cards
 # ======================================================================
 def build_card(kind: str, list_name: str, user: Optional[discord.User], user_id: int, reason: str, source: str,
-               moderator: str, status: str) -> discord.Embed:
+               moderator: str, status: str, server: str = "") -> discord.Embed:
+    """server is the name of the server the card is about, when it's posted in a staff server."""
+    here = f"in **{server}**" if server else "here"
     if kind == PENDING_ALERT:
         e = discord.Embed(title="⚠️ A member is on a ban list", color=0xF1C40F,
                           description=f"<@{user_id}> was **banned** in **{source or 'another server'}** and is a member "
-                                      f"here.\nBan sync is in alert-only mode, so nothing was done. Your moderators decide.")
+                                      f"{here}.\nBan sync is in alert-only mode, so nothing was done. Your moderators decide.")
     elif kind == PENDING_BAN:
         e = discord.Embed(title="🔨 Ban Sync Request", color=0xF1C40F,
                           description=f"<@{user_id}> was **banned** in **{source or 'another server'}**.\n"
-                                      f"Should they be banned here as well?")
+                                      f"Should they be banned {here} as well?")
     else:
         e = discord.Embed(title="🕊️ Unban Sync Request", color=0xF1C40F,
                           description=f"<@{user_id}> was taken off the ban list.\n"
+                                      f"They were banned {here} through the list. Should they be unbanned there too?"
+                                      if server else
+                                      f"<@{user_id}> was taken off the ban list.\n"
                                       f"They were banned here through the list. Should they be unbanned here too?")
+    if server:
+        e.add_field(name="Server", value=server, inline=False)
     tag = str(user) if user else "unknown"
     e.add_field(name="User", value=f"<@{user_id}>\n`{tag}`\n`{user_id}`", inline=True)
     e.add_field(name="Ban list", value=list_name, inline=True)
@@ -90,37 +97,44 @@ def build_card(kind: str, list_name: str, user: Optional[discord.User], user_id:
     e.add_field(name="Status", value=status, inline=False)
     if user and user.display_avatar:
         e.set_thumbnail(url=user.display_avatar.url)
-    e.set_footer(text="Approvers: server owner, administrators, Ban Members, approver roles")
+    e.set_footer(text="Approvers: the staff role, or Ban Members in this server" if server else
+                 "Approvers: server owner, administrators, Ban Members, approver roles")
     e.timestamp = discord.utils.utcnow()
     return e
 
 
-def card_view(kind: str, list_id: int, user_id: int) -> discord.ui.View:
-    """Buttons carry the list and user in their custom_id, so they keep working after restarts
-    (handled in on_interaction, not by a stored View)."""
+def card_view(kind: str, list_id: int, user_id: int, guild_id: int) -> discord.ui.View:
+    """Buttons carry the list, user and server in their custom_id, so they keep working after restarts
+    (handled in on_interaction, not by a stored View). The server is needed because a staff server's
+    cards are pressed in a different server from the one they act on."""
     v = discord.ui.View(timeout=None)
     if kind == PENDING_ALERT:
         v.add_item(discord.ui.Button(label="Mark handled", emoji="✅", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:handled:{list_id}:{user_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:handled:{list_id}:{user_id}:{guild_id}"))
     elif kind == PENDING_BAN:
         v.add_item(discord.ui.Button(label="Approve Ban", emoji="🔨", style=discord.ButtonStyle.danger,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:ban:{list_id}:{user_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:ban:{list_id}:{user_id}:{guild_id}"))
         v.add_item(discord.ui.Button(label="Ignore", emoji="✖️", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:ignore:{list_id}:{user_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:ignore:{list_id}:{user_id}:{guild_id}"))
     else:
         v.add_item(discord.ui.Button(label="Approve Unban", emoji="🕊️", style=discord.ButtonStyle.success,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:unban:{list_id}:{user_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:unban:{list_id}:{user_id}:{guild_id}"))
         v.add_item(discord.ui.Button(label="Keep Ban", emoji="🔒", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"{CUSTOM_ID_PREFIX}:keep:{list_id}:{user_id}"))
+                                     custom_id=f"{CUSTOM_ID_PREFIX}:keep:{list_id}:{user_id}:{guild_id}"))
     return v
 
 
-def parse_custom_id(cid: str) -> Optional[tuple[str, int, int]]:
+def parse_custom_id(cid: str) -> Optional[tuple[str, int, int, int]]:
+    """(action, list, user, server). Cards from before the server was in the ID give server 0,
+    meaning the server they were pressed in."""
     parts = cid.split(":")
-    if len(parts) != 4 or parts[0] != CUSTOM_ID_PREFIX or parts[1] not in {"ban", "ignore", "unban", "keep", "handled"}:
+    if len(parts) not in (4, 5) or parts[0] != CUSTOM_ID_PREFIX or parts[1] not in {"ban", "ignore", "unban", "keep", "handled"}:
         return None
     try:
-        return parts[1], int(parts[2]), int(parts[3])
+        guild_id = int(parts[4]) if len(parts) == 5 else 0
+        if len(parts) == 5 and guild_id <= 0:
+            return None
+        return parts[1], int(parts[2]), int(parts[3]), guild_id
     except ValueError:
         return None
 
@@ -153,7 +167,7 @@ class BanSyncBot(commands.Bot):
             self.owner_set.add(app.owner.id)
         log.info("Bot owners: %s", self.owner_set)
 
-        for cmd in (syncbans, synccurrentbans, setupban):
+        for cmd in (syncbans, synccurrentbans, setupban, staffalerts):
             self.tree.add_command(cmd)
         owner_group = OwnerGroup()
         home_ok = False
@@ -269,14 +283,36 @@ class BanSyncBot(commands.Bot):
         except discord.HTTPException:
             user = None
         status = auto_status or ("⏳ Waiting for a moderator" if kind == PENDING_ALERT else "⏳ Awaiting approval")
-        embed = build_card(kind, lst.name, user, user_id, reason, source, moderator, status)
+        ch_guild = getattr(getattr(ch, "guild", None), "id", guild_id)
+        server = self.guild_name(guild_id) if ch_guild != guild_id else ""  # posted in a staff server
+        embed = build_card(kind, lst.name, user, user_id, reason, source, moderator, status, server)
         if auto_status:
             embed.color = 0x3498DB
             msg = await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         else:
-            msg = await ch.send(embed=embed, view=card_view(kind, lst.id, user_id),
+            msg = await ch.send(embed=embed, view=card_view(kind, lst.id, user_id, guild_id),
                                 allowed_mentions=discord.AllowedMentions.none())
         return msg.id
+
+    async def post_ban_log(self, channel_id: int, guild_id: int, user_id: int, reason: str, moderator: str) -> None:
+        ch = self.get_channel(channel_id)
+        if not isinstance(ch, discord.abc.Messageable):
+            return
+        try:
+            user = await self.fetch_user(user_id)
+        except discord.HTTPException:
+            user = None
+        e = discord.Embed(title=f"🔨 Banned in {self.guild_name(guild_id)}", color=0xE74C3C)
+        e.add_field(name="User", value=f"<@{user_id}>\n`{user or 'unknown'}`\n`{user_id}`", inline=True)
+        e.add_field(name="Banned by", value=moderator or "Unknown", inline=True)
+        e.add_field(name="Reason", value=reason[:1024], inline=False)
+        if user and user.display_avatar:
+            e.set_thumbnail(url=user.display_avatar.url)
+        e.timestamp = discord.utils.utcnow()
+        try:
+            await ch.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as err:
+            log.warning("Could not post to staff server: %s", err)
 
     async def close_request(self, channel_id: int, message_id: int, status: str) -> None:
         ch = self.get_channel(channel_id)
@@ -310,11 +346,20 @@ class BanSyncBot(commands.Bot):
         return [(b.user.id, b.reason) async for b in g.bans(limit=10000)]
 
     # ---------- permissions ----------
-    async def can_decide(self, member: discord.abc.User, guild: discord.Guild) -> bool:
+    async def can_decide(self, member: discord.abc.User, guild: discord.Guild, target: int = 0) -> bool:
+        """guild is where the button was pressed; target the server the card acts on, when different
+        (a staff server's card): then the staff roles, or Ban Members in the staff server, decide."""
         if OWNER_CAN_APPROVE and member.id in self.owner_set:
             return True
         if not isinstance(member, discord.Member):
             return False
+        if target and target != guild.id:
+            cfg = await self.db.get_config(target)
+            if not cfg.has_staff_link or cfg.staff_guild != guild.id:
+                return False  # not (or no longer) that server's staff server
+            p = member.guild_permissions
+            return (member.id == guild.owner_id or p.administrator or p.ban_members
+                    or any(r.id in cfg.staff_roles for r in member.roles))
         p = member.guild_permissions
         if member.id == guild.owner_id or p.administrator or p.ban_members:
             return True
@@ -347,6 +392,8 @@ class BanSyncBot(commands.Bot):
             if not (await self.db.get_config(guild.id)).lite_handles:
                 return
             moderator, reason = await self.find_audit(guild, user)
+            await self.engine.log_staff_ban(guild.id, user.id, reason,
+                                            f"{moderator} (<@{moderator.id}>)" if moderator else "")
             if moderator and moderator.id == self.user.id:
                 return
             await self.engine.on_local_ban(guild.id, user.id, reason, str(moderator) if moderator else "")
@@ -374,14 +421,16 @@ class BanSyncBot(commands.Bot):
         parsed = parse_custom_id((inter.data or {}).get("custom_id", ""))
         if not parsed:
             return
-        action, list_id, user_id = parsed
+        action, list_id, user_id, target = parsed
+        target = target or inter.guild.id
         try:
-            if not await self.can_decide(inter.user, inter.guild):
+            if not await self.can_decide(inter.user, inter.guild, target):
                 return await inter.response.send_message(
-                    "⛔ Only the server owner, administrators, members with Ban Members, or an approver role "
-                    "can decide this.", ephemeral=True)
+                    "⛔ Only the staff role or members with Ban Members here can decide this." if target != inter.guild.id
+                    else "⛔ Only the server owner, administrators, members with Ban Members, or an approver role "
+                         "can decide this.", ephemeral=True)
             await inter.response.defer(ephemeral=True, thinking=True)
-            status, reply = await self.engine.decide(inter.guild.id, list_id, user_id, action, str(inter.user))
+            status, reply = await self.engine.decide(target, list_id, user_id, action, str(inter.user))
             if status and inter.message:
                 await self.close_request(inter.channel_id, inter.message.id, status)
             await inter.followup.send(reply, ephemeral=True)
@@ -421,11 +470,15 @@ def settings_text(cfg: GuildConfig, lists, changed: bool) -> str:
     lines.append("• This server's unbans: " + ("sent to the other servers" if cfg.share_unbans else "kept local"))
     if cfg.approver_roles:
         lines.append("• Approver roles: " + ", ".join(f"<@&{r}>" for r in cfg.approver_roles))
+    if cfg.has_staff_link:
+        logged = ", and this server's bans are logged there" if cfg.staff_ban_log else ""
+        lines.append(f"• Staff server: **{bot.guild_name(cfg.staff_guild)}** <#{cfg.staff_channel}>: cards and alerts "
+                     f"go there instead{logged}. Change it with `/staffalerts` in that server.")
     if lists:
         lines.append("\nLists: " + ", ".join(f"**{l.name}** ({l.bans} bans)" for l in lists))
     else:
         lines.append("\nNot on any ban list yet. Join one with `/syncbans <code>`.")
-    if cfg.mode not in (MODE_AUTO, MODE_SEND_ONLY) and not cfg.approval_channel:
+    if cfg.mode not in (MODE_AUTO, MODE_SEND_ONLY) and not (cfg.approval_channel or cfg.has_staff_link):
         lines.append("\n⚠️ This mode needs a channel. Set one with the `channel` option.")
     if cfg.mode == MODE_SEND_ONLY:
         lines.append("\nℹ️ Send only: this server's bans go to its lists, but nothing from the lists is applied here."
@@ -584,6 +637,95 @@ async def setupban(inter: discord.Interaction,
     if DASHBOARD_URL:
         text += f"\n\nDashboard: <{DASHBOARD_URL}/manage/{inter.guild_id}/bansync>"
     await inter.response.send_message(text, ephemeral=True)
+
+
+# ======================================================================
+# Staff server (run in the staff server)
+# ======================================================================
+def staff_roles_label(roles: list[int]) -> str:
+    return ", ".join(f"<@&{r}>" for r in roles) if roles else "members with Ban Members here"
+
+
+async def main_server_ac(inter: discord.Interaction, current: str):
+    cur = current.lower()
+    return [app_commands.Choice(name=f"{g.name} ({g.id})"[:100], value=str(g.id))
+            for g in sorted(inter.client.guilds, key=lambda g: g.name.lower())
+            if g.id != inter.guild_id and (cur in g.name.lower() or cur in str(g.id))][:25]
+
+
+@app_commands.command(name="staffalerts", description="Run in your staff server: post another server's ban sync "
+                                                       "requests, alerts and bans in this channel")
+@app_commands.describe(server="The server whose alerts should come here (leave out to see what's linked)",
+                       role="Staff role here that may press the buttons", bans="Also log every ban made in that server here",
+                       stop="Stop sending that server's alerts here")
+@app_commands.autocomplete(server=main_server_ac)
+@app_commands.choices(bans=[app_commands.Choice(name="On", value="on"), app_commands.Choice(name="Off", value="off")],
+                      stop=[app_commands.Choice(name="Yes, stop", value="yes")])
+@app_commands.guild_only()
+async def staffalerts(inter: discord.Interaction, server: Optional[str] = None, role: Optional[discord.Role] = None,
+                      bans: Optional[app_commands.Choice[str]] = None, stop: Optional[app_commands.Choice[str]] = None):
+    if not await require_manager(inter):
+        return
+    db = bot.db
+    staff_guild = inter.guild_id
+    if not server:
+        links = await db.staff_links(staff_guild)
+        if not links:
+            return await inter.response.send_message(
+                "No server sends its ban sync alerts here yet. In the channel you want them in, run "
+                "`/staffalerts server:<main server> role:@Staff`.", ephemeral=True)
+        lines = ["**Servers sending their ban sync alerts here**"]
+        lines += [f"• **{bot.guild_name(c.guild_id)}** (`{c.guild_id}`) → <#{c.staff_channel}>, bans "
+                  f"{'logged' if c.staff_ban_log else 'not logged'}, buttons: {staff_roles_label(c.staff_roles)}"
+                  for c in links]
+        return await inter.response.send_message("\n".join(lines), ephemeral=True)
+
+    main_id = int(server) if server.strip().isdigit() else 0
+    if not main_id:
+        raise app_commands.AppCommandError("Pick the main server from the suggestions, or paste its ID.")
+    if main_id == staff_guild:
+        raise app_commands.AppCommandError("That's this server. Run this in your **staff** server and pick the **main** one.")
+    main = bot.get_guild(main_id)
+    if not main:
+        raise app_commands.AppCommandError("I'm not in that server, so I can't send its alerts here. Add me there first.")
+    if inter.user.id not in bot.owner_set:
+        member = main.get_member(inter.user.id)
+        if member is None:
+            try:
+                member = await main.fetch_member(inter.user.id)
+            except discord.HTTPException:
+                member = None
+        p = member.guild_permissions if member else None
+        if not p or not (p.manage_guild or p.administrator):
+            raise app_commands.AppCommandError(f"You need **Manage Server** in **{main.name}** too, to send its alerts here.")
+
+    cfg = await db.get_config(main_id)
+    if stop:
+        if not cfg.has_staff_link or cfg.staff_guild != staff_guild:
+            return await inter.response.send_message(f"**{main.name}** doesn't send its alerts here.", ephemeral=True)
+        cfg.clear_staff_link()
+        await db.save_config(cfg)
+        return await inter.response.send_message(
+            f"✅ Stopped. **{main.name}**'s cards and alerts go back to its own channel.", ephemeral=True)
+
+    if cfg.staff_guild != staff_guild:  # new link: log bans by default, no roles yet
+        cfg.staff_roles, cfg.staff_ban_log = [], True
+    cfg.staff_guild, cfg.staff_channel = staff_guild, inter.channel_id
+    if role:
+        cfg.staff_roles = [role.id]
+    if bans:
+        cfg.staff_ban_log = bans.value == "on"
+    await db.save_config(cfg)
+
+    lines = [f"✅ **{main.name}**'s ban sync requests and alerts will be posted in <#{inter.channel_id}> instead of "
+             f"its own channel.",
+             "• Its bans: " + ("logged here" if cfg.staff_ban_log else "not logged here"),
+             "• Who can press the buttons: " + staff_roles_label(cfg.staff_roles)]
+    if not cfg.lite_handles:
+        lines.append("\nℹ️ Halo handles ban sync in that server, so Halo posts here instead of me. It must be in this server.")
+    elif cfg.mode not in (MODE_ALERT, MODE_SEND_ONLY):
+        lines.append(f"\nI still need **Ban Members** in **{main.name}** for the Approve button to work.")
+    await inter.response.send_message("\n".join(lines), ephemeral=True)
 
 
 # ======================================================================

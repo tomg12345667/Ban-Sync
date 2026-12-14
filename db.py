@@ -45,6 +45,12 @@ class GuildConfig:
     share_unbans: bool = True
     handler: str = HANDLER_HALO
     approver_roles: list[int] = field(default_factory=list)
+    # Staff server link: cards and alerts go to staff_channel (in staff_guild) instead of approval_channel,
+    # staff_roles there may press the buttons, and with staff_ban_log every ban here is logged there too.
+    staff_guild: int = 0
+    staff_channel: int = 0
+    staff_roles: list[int] = field(default_factory=list)
+    staff_ban_log: bool = False
 
     def normalize(self) -> None:
         if self.mode not in (MODE_AUTO, MODE_ALERT, MODE_SEND_ONLY):
@@ -54,6 +60,16 @@ class GuildConfig:
         if self.handler != HANDLER_LITE:
             self.handler = HANDLER_HALO
         self.approver_roles = list(self.approver_roles or [])
+        self.staff_roles = list(self.staff_roles or [])
+        if not self.staff_guild or not self.staff_channel:
+            self.clear_staff_link()
+
+    @property
+    def has_staff_link(self) -> bool:
+        return bool(self.staff_guild and self.staff_channel)
+
+    def clear_staff_link(self) -> None:
+        self.staff_guild, self.staff_channel, self.staff_roles, self.staff_ban_log = 0, 0, [], False
 
     @property
     def receives(self) -> bool:
@@ -119,7 +135,7 @@ class Database:
                 missing.append(t)
         if missing or not await self.pool.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
-                "WHERE table_name = 'bansync_guild_configs' AND column_name = 'handler')"):
+                "WHERE table_name = 'bansync_guild_configs' AND column_name = 'staff_ban_log')"):
             raise SystemExit(
                 "Halo's ban list tables are missing or out of date. Update Halo (the 'halo' branch) "
                 "and start it once so it creates them, then start this bot.")
@@ -133,14 +149,17 @@ class Database:
     # ---------- server settings ----------
     async def get_config(self, guild_id: int) -> GuildConfig:
         r = await self.pool.fetchrow(
-            "SELECT mode, scope, approval_channel, share_bans, share_unbans, handler, approver_roles "
+            "SELECT mode, scope, approval_channel, share_bans, share_unbans, handler, approver_roles, "
+            "staff_guild, staff_channel, staff_roles, staff_ban_log "
             "FROM bansync_guild_configs WHERE guild_id = $1", guild_id)
         cfg = GuildConfig(guild_id=guild_id)
         if r:
             cfg = GuildConfig(guild_id=guild_id, mode=r["mode"], scope=r["scope"],
                               approval_channel=r["approval_channel"], share_bans=r["share_bans"],
                               share_unbans=r["share_unbans"], handler=r["handler"],
-                              approver_roles=list(r["approver_roles"] or []))
+                              approver_roles=list(r["approver_roles"] or []),
+                              staff_guild=r["staff_guild"], staff_channel=r["staff_channel"],
+                              staff_roles=list(r["staff_roles"] or []), staff_ban_log=r["staff_ban_log"])
         cfg.normalize()
         return cfg
 
@@ -148,14 +167,23 @@ class Database:
         c.normalize()
         await self.pool.execute(
             """INSERT INTO bansync_guild_configs
-                (guild_id, mode, scope, approval_channel, share_bans, share_unbans, handler, approver_roles, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+                (guild_id, mode, scope, approval_channel, share_bans, share_unbans, handler, approver_roles,
+                 staff_guild, staff_channel, staff_roles, staff_ban_log, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
                ON CONFLICT (guild_id) DO UPDATE SET mode = EXCLUDED.mode, scope = EXCLUDED.scope,
                 approval_channel = EXCLUDED.approval_channel, share_bans = EXCLUDED.share_bans,
                 share_unbans = EXCLUDED.share_unbans, handler = EXCLUDED.handler,
-                approver_roles = EXCLUDED.approver_roles, updated_at = now()""",
+                approver_roles = EXCLUDED.approver_roles, staff_guild = EXCLUDED.staff_guild,
+                staff_channel = EXCLUDED.staff_channel, staff_roles = EXCLUDED.staff_roles,
+                staff_ban_log = EXCLUDED.staff_ban_log, updated_at = now()""",
             c.guild_id, c.mode, c.scope, c.approval_channel, c.share_bans, c.share_unbans, c.handler,
-            c.approver_roles)
+            c.approver_roles, c.staff_guild, c.staff_channel, c.staff_roles, c.staff_ban_log)
+
+    async def staff_links(self, staff_guild: int) -> list[GuildConfig]:
+        """The servers that send their cards and alerts to this staff server."""
+        rows = await self.pool.fetch(
+            "SELECT guild_id FROM bansync_guild_configs WHERE staff_guild = $1 ORDER BY guild_id", staff_guild)
+        return [await self.get_config(r["guild_id"]) for r in rows]
 
     # ---------- lists ----------
     async def all_lists(self) -> list[BanList]:

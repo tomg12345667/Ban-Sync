@@ -442,3 +442,78 @@ async def test_send_only_shares_but_never_receives(db):
     await eng.on_member_join(A, 50)
     assert "Checked 2 list bans: 0 banned." == await eng.full_sync(A)
     assert not [c for c in api.cards if c["guild"] == A]
+
+
+async def test_staff_server_gets_cards_alerts_and_ban_log(db):
+    lst = await make_list(db)
+    STAFF = 900
+    api = FakeDiscord([A, B, STAFF], members={B: {7, 8}})
+    api.ban_logs = []
+
+    async def post_ban_log(channel, g, u, reason, moderator):
+        api.ban_logs.append(dict(channel=channel, guild=g, user=u, reason=reason, moderator=moderator))
+    api.post_ban_log = post_ban_log
+    eng = SyncEngine(db, api)
+    await setup_guild(db, A, lst)
+    await setup_guild(db, B, lst)
+
+    cfg = await db.get_config(B)
+    cfg.staff_guild, cfg.staff_channel, cfg.staff_roles, cfg.staff_ban_log = STAFF, 901, [902], True
+    await db.save_config(cfg)
+    got = await db.get_config(B)
+    assert got.has_staff_link and got.staff_roles == [902] and got.staff_ban_log
+    assert [c.guild_id for c in await db.staff_links(STAFF)] == [B]
+
+    # A ban in A: B's approval card goes to the staff channel, and acts on B.
+    await eng.on_local_ban(A, 7, "raider", "mod#1")
+    card = api.cards[-1]
+    assert card["guild"] == B and card["channel"] == 901 and card["kind"] == "ban"
+    pending = await db.pool.fetchrow("SELECT channel_id FROM bansync_pending WHERE guild_id = $1 AND user_id = 7", B)
+    assert pending["channel_id"] == 901
+    status, _ = await eng.decide(B, lst.id, 7, "ban", "staffer")
+    assert status.startswith("✅") and (B, 7) in api.bans
+
+    # B's own ban is logged in the staff server; A has no staff link, so nothing for A.
+    await eng.log_staff_ban(B, 8, "spam", "mod#2")
+    await eng.log_staff_ban(A, 8, "spam", "mod#2")
+    assert api.ban_logs == [dict(channel=901, guild=B, user=8, reason="spam", moderator="mod#2")]
+
+    # Ban log off: cards still go to staff, no log.
+    cfg = await db.get_config(B)
+    cfg.staff_ban_log = False
+    await db.save_config(cfg)
+    await eng.log_staff_ban(B, 8, "spam", "")
+    assert len(api.ban_logs) == 1
+
+    # Bot not in the staff server: back to B's own channel.
+    api.guilds.discard(STAFF)
+    await eng.on_local_ban(A, 8, "raider", "")
+    assert api.cards[-1]["channel"] == B + 1
+
+    # Unlinked.
+    cfg = await db.get_config(B)
+    cfg.clear_staff_link()
+    await db.save_config(cfg)
+    assert not (await db.get_config(B)).has_staff_link and await db.staff_links(STAFF) == []
+
+    # Halo-handled servers aren't logged by this bot.
+    cfg = await db.get_config(A)
+    cfg.handler, cfg.staff_guild, cfg.staff_channel, cfg.staff_ban_log = HANDLER_HALO, STAFF, 1, True
+    await db.save_config(cfg)
+    api.guilds.add(STAFF)
+    await eng.log_staff_ban(A, 9, "x", "")
+    assert len(api.ban_logs) == 1
+
+
+async def test_custom_ids_carry_the_server():
+    pytest.importorskip("discord")
+    import bot as botmod
+    v = botmod.card_view("ban", 3, 1234567890123456789, 1234567890123456789)
+    ids = [c.custom_id for c in v.children]
+    assert all(len(i) <= 100 for i in ids)
+    assert botmod.parse_custom_id(ids[0]) == ("ban", 3, 1234567890123456789, 1234567890123456789)
+    assert botmod.parse_custom_id("bansync:ban:3:4") == ("ban", 3, 4, 0)  # old cards
+    for bad in ("bansync:ban:3:4:0", "bansync:ban:3:4:x", "bansync:nope:3:4:5", "bansync:ban:3:4:5:6"):
+        assert botmod.parse_custom_id(bad) is None
+    e = botmod.build_card("ban", "L", None, 4, "r", "A", "m", "⏳", server="Main")
+    assert "in **Main**" in e.description and e.fields[0].value == "Main"

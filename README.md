@@ -34,6 +34,7 @@ another bot (Dyno, Carl, Wick…) or the API, the other servers on that list get
 | `/syncbans code` | Join a ban list and apply its bans. Without a code, re-apply everything |
 | `/synccurrentbans` | Upload this server's existing bans to its lists |
 | `/setupban` | Show or change the settings below |
+| `/staffalerts` | Run in a **staff server**: send another server's cards, alerts and bans there (see below) |
 
 `/setupban` options:
 
@@ -68,6 +69,28 @@ and stops repeat alerts for that person. The server only receives: its own bans 
 
 **Who can press the buttons:** the server owner, administrators, members with
 **Ban Members**, the server's approver roles, and the bot owner.
+
+### Staff server alerts
+
+For communities with a separate staff server. In the staff server, in the channel
+the alerts should go to, someone with **Manage Server in both servers** runs:
+
+```
+/staffalerts server:<main server> role:@Staff
+```
+
+From then on the main server's approval cards and alerts are posted in that staff
+channel instead of the main server's channel (with a **Server** line saying which
+server they're for), and every ban made in the main server is logged there too
+(who, reason, banned by). Pressing **Approve Ban** in the staff server bans in the main
+server, so the bot still needs Ban Members there.
+
+- **Buttons in the staff server:** the chosen staff role, members with Ban Members or
+  admin in the staff server, and the bot owner.
+- `bans:Off` keeps the cards but stops the ban log. `stop:Yes` unlinks.
+- `/staffalerts` with no options lists the servers linked to this staff server.
+- The bot must be in both servers. If it leaves the staff server, cards go back to
+  the main server's own channel.
 
 **Owner commands** (`/bansync`, bot owner only):
 
