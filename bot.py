@@ -571,6 +571,16 @@ async def server_ac(inter: discord.Interaction, current: str):
             if cur in g.name.lower() or cur in str(g.id)][:25]
 
 
+async def channel_ac(inter: discord.Interaction, current: str):
+    server = getattr(inter.namespace, "server", None)
+    g = inter.client.get_guild(int(server)) if server and str(server).isdigit() else None
+    if not g:
+        return []
+    cur = current.lower()
+    return [app_commands.Choice(name=f"#{ch.name}"[:100], value=str(ch.id))
+            for ch in g.text_channels if cur in ch.name.lower()][:25]
+
+
 async def list_ac(inter: discord.Interaction, current: str):
     cur = current.lower()
     return [app_commands.Choice(name=f"{l.name} ({l.invite_code})"[:100], value=l.invite_code)
@@ -587,26 +597,53 @@ class OwnerGroup(app_commands.Group):
         await inter.response.send_message("⛔ Only the bot owner can use this.", ephemeral=True)
         return False
 
-    @app_commands.command(name="link", description="Put a server on a ban list, handled by this bot")
-    @app_commands.describe(server="Server to add", ban_list="The ban list", channel="Channel ID for approval requests")
-    @app_commands.autocomplete(server=server_ac, ban_list=list_ac)
-    async def link(self, inter: discord.Interaction, server: str, ban_list: str, channel: Optional[str] = None):
+    @app_commands.command(name="link", description="Put a server on a ban list and set it up, without needing Manage Server there")
+    @app_commands.describe(server="Server to add", ban_list="The ban list", channel="Channel for cards and alerts",
+                           mode="How list bans are handled there", who="Only current members, or everyone on the list")
+    @app_commands.autocomplete(server=server_ac, ban_list=list_ac, channel=channel_ac)
+    @app_commands.choices(
+        mode=[app_commands.Choice(name="Auto ban", value=MODE_AUTO),
+              app_commands.Choice(name="Request approval", value=MODE_APPROVAL),
+              app_commands.Choice(name="Alert only (no moderator permissions needed)", value=MODE_ALERT)],
+        who=[app_commands.Choice(name="Only current members", value=SCOPE_MEMBERS),
+             app_commands.Choice(name="Everyone on the list", value=SCOPE_ALL)],
+    )
+    async def link(self, inter: discord.Interaction, server: str, ban_list: str, channel: Optional[str] = None,
+                   mode: Optional[app_commands.Choice[str]] = None, who: Optional[app_commands.Choice[str]] = None):
         g = inter.client.get_guild(int(server)) if server.isdigit() else None
         if not g:
             raise app_commands.AppCommandError("I'm not in that server (pick one from the list).")
         lst = await bot.db.list_by_code(ban_list)
         if not lst:
             raise app_commands.AppCommandError("Pick a ban list from the suggestions.")
-        await bot.db.join_list(lst.id, g.id)
+        if channel and not (channel.isdigit() and g.get_channel(int(channel))):
+            raise app_commands.AppCommandError("That channel isn't in the selected server (pick one from the list).")
+
+        # Settings first, so the first sync already uses them.
         cfg = await bot.db.get_config(g.id)
         cfg.handler = HANDLER_LITE
-        if channel and channel.isdigit() and g.get_channel(int(channel)):
+        if channel:
             cfg.approval_channel = int(channel)
+        if mode:
+            cfg.mode = mode.value
+        if who:
+            cfg.scope = who.value
         await bot.db.save_config(cfg)
-        missing = [n for n, v in REQUIRED_PERMS if v and not getattr(g.me.guild_permissions, n)]
+        await bot.db.join_list(lst.id, g.id)
+
+        needed = ALERT_ONLY_PERMS if cfg.mode == MODE_ALERT else REQUIRED_PERMS
+        missing = [n for n, v in needed if v and not getattr(g.me.guild_permissions, n)]
         warn = f"\n⚠️ Missing permissions there: `{', '.join(missing)}`" if missing else ""
-        await inter.response.send_message(f"✅ **{g.name}** is on **{lst.name}**, handled by this bot.{warn}",
-                                          ephemeral=True)
+        if not cfg.approval_channel and cfg.mode != MODE_AUTO:
+            warn += "\n⚠️ No channel set, so nothing can be posted there. Add `channel:`."
+        elif cfg.approval_channel:
+            ch = g.get_channel(cfg.approval_channel)
+            p = ch.permissions_for(g.me) if ch else None
+            if not p or not (p.view_channel and p.send_messages and p.embed_links):
+                warn += f"\n⚠️ I can't post in <#{cfg.approval_channel}>: give me View Channel, Send Messages and Embed Links there."
+        await inter.response.send_message(
+            f"✅ **{g.name}** is on **{lst.name}**, handled by this bot ({mode_label(cfg.mode)}, "
+            f"{'members only' if cfg.mode == MODE_ALERT else scope_label(cfg.scope)}).{warn}", ephemeral=True)
         bot.run_and_report(_prefixed("🔄 **Ban Sync:** ", bot.engine.full_sync(g.id)), cfg.approval_channel)
 
     @app_commands.command(name="unlink", description="Take a server off a ban list")

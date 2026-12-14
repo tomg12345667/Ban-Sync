@@ -73,7 +73,7 @@ and stops repeat alerts for that person. The server only receives: its own bans 
 
 | Command | What it does |
 |---|---|
-| `/bansync link server ban_list [channel]` | Put a server on a list, handled by this bot, without its admins running `/syncbans` |
+| `/bansync link server ban_list [channel] [mode] [who]` | Put a server on a list and set it up, handled by this bot. Works in servers where you don't have Manage Server |
 | `/bansync unlink server ban_list` | Take a server off a list |
 | `/bansync lists` | Every list, its servers, and which bot handles each |
 | `/bansync lookup user_id` | Which lists a user is on, where from, and why |
